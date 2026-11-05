@@ -1,248 +1,428 @@
-# 📄 Enfrasys Design Document Generator
-An intelligent, enterprise-ready web application designed to automatically convert Design Documentation presentations slides (.pptx) into comprehensive, formal Microsoft Word Solution Design Documents (.docx). Powered by Microsoft Foundry (Agentic AI), Azure AI Content Understanding, Azure Cosmos DB, and Azure Blob Storage.
+# 📄 Enfrasys Document Generator
+
+An enterprise-ready, AI-orchestrated document generation platform designed to streamline and automate technical documentation for cloud and architecture projects. Powered by **Microsoft Foundry (Agentic AI)**, **Azure OpenAI (GPT-4o Vision & GPT-4.1)**, **Azure AI Content Understanding**, **Azure Resource Manager (ARM)**, **Azure Cosmos DB**, and **Azure Blob Storage**.
+
+The platform provides two primary document generation capabilities:
+1. **Design Document Generator:** Transforms PowerPoint presentation decks (`.pptx`) into formal, publication-ready Microsoft Word Solution Design Documents (`.docx`).
+2. **Final Configuration Generator:** Connects directly to client Azure tenants via Microsoft Entra ID, extracts live resource configuration blades across subscriptions and resource groups, and produces comprehensive Final Configuration Documents (`.docx`) complete with AI-generated service overviews.
+
+---
 
 ## 📖 Overview
-This project provides a Next.js-based frontend for the design document generator UI, and a FastAPI-based backend for the document generation process. In Enfrasys, most of the design document will be created in `.pptx` format. This deck is presented to the customer first hand, before the proper, formal design document in `.docx` format is produced. This tool accelerates the process of drafting that final `.docx` file by intelligently extracting and analyzing the presentation content.
 
-The solution leverages Microsoft AI Services such as the Microsoft Foundry Agentic solution, Azure OpenAI Vision, and Azure AI Content Understanding, together with open-source technologies (like python-pptx) to execute the document transformation with high fidelity. All generated documents and task metadata are persisted to Azure Cosmos DB and Azure Blob Storage for long-term history tracking and retrieval.
+In modern cloud consulting and infrastructure projects at Enfrasys, project documentation follows two essential stages:
+- **Solution Design:** Architects present initial architectural designs and blueprints to customers using PowerPoint decks (`.pptx`). Converting these visual presentations into exhaustive, formal Microsoft Word (`.docx`) design documents is typically labor-intensive and time-consuming.
+- **Final Configuration (As-Built):** Following deployment, engineers must document the exact, live configuration of all deployed cloud resources as an "as-built" record. Manually auditing and transcribing Azure resource properties into formal documents is tedious and prone to human error.
+
+The **Enfrasys Document Generator** unifies and accelerates both workflows through a modern **Next.js** web interface and high-performance **FastAPI** microservice backends, integrating cutting-edge Azure AI models, Agentic workflows, and cloud-native storage.
+
+---
 
 ## ✨ Key Features
-- **Automated Document Generation:** Seamlessly converts uploaded `.pptx` presentations into fully formatted `.docx` design documents.
-- **Interactive AI Context:** Users can manually override or add specific AI context (presenter notes) to individual slides, providing targeted guidance for the document generation.
-- **Dynamic Cost Estimation:** Transparently calculates and displays the estimated price for generating a specific document based on token usage and slide count, with user-configurable pricing rates (USD & MYR).
-- **Custom Document Naming:** Users can rename the generated design document before the final output is produced.
-- **Generation History Dashboard:** A dedicated History page to view all past generated documents in a searchable table, complete with task ID, document name, type, date/time, status, and dual-currency cost breakdown.
-- **Document Actions:** From the History table, users can View, Download, or Delete any previously generated document directly.
-- **Cloud-Persisted Storage:** Generated documents are automatically uploaded to Azure Blob Storage and task metadata is stored in Azure Cosmos DB, ensuring data durability and freeing up App Service disk space.
-- **Automatic Server Cleanup:** After a task is completed and persisted to the cloud, all local files are automatically cleaned up to prevent disk exhaustion on the App Service.
-- **Agentic AI Orchestration:** Powered by Microsoft Foundry Agentic Architecture (Orchestrator and Writer agents) utilizing GPT-4.1 to dynamically construct a bespoke Table of Contents and generate technical content that maps directly to the provided slides.
-- **Advanced Content Extraction:** Deep parsing of slide text, speaker notes, and tables using `python-pptx` and Azure AI Content Understanding.
-- **Vision AI Analysis:** Automatic extraction of diagrams and architecture images, which are then analyzed and described by Azure OpenAI Vision (GPT-4o).
-- **Modern Web UI:** A sleek, responsive Next.js frontend featuring drag-and-drop file uploads, real-time status polling, interactive slide previews, and a premium History dashboard.
 
-## 🏗️ Architecture
-The system consists of a decoupled frontend and backend, supported by Azure cloud services:
-1. **Frontend (Next.js):** Handles the user interface, file uploads, progress polling, interactive slide previews, context editing, Settings page (for pricing configuration), and the History dashboard.
-2. **Backend (FastAPI):** Exposes REST endpoints to manage background tasks for file processing. It orchestrates content extraction and communication with the Azure AI ecosystem (OpenAI Vision, Content Understanding, and Agentic endpoints) to assemble the final Word document. After generation, it uploads outputs to Azure Blob Storage and persists task metadata to Azure Cosmos DB.
-3. **Azure Cosmos DB:** Stores task records (status, cost metrics, document type, generated filename) and user-configurable pricing settings. Enables the History dashboard and cross-session data persistence.
-4. **Azure Blob Storage:** Stores all generated document outputs (`.docx`, `.md`, thumbnails) for long-term retrieval, enabling downloads even after the App Service has cleaned up local files.
+### 🏛️ 1. Solution Design Document Generator
+- **Presentation-to-Document Transformation:** Automatically converts uploaded `.pptx` slides into fully structured `.docx` Solution Design Documents.
+- **Advanced Content Extraction:** Deeply parses slide text, speaker notes, and tabular data using `python-pptx` and **Azure AI Content Understanding**.
+- **Vision AI Diagram Analysis:** Automatically isolates architecture diagrams and visual elements, sending them to **Azure OpenAI GPT-4o Vision** to produce detailed technical descriptions.
+- **Agentic AI Orchestration:** Employs Microsoft Foundry Agentic Architecture (**Orchestrator** and **Writer** agents powered by GPT-4.1) to construct a bespoke Table of Contents and author rigorous technical narrative sections aligned with the slides.
+- **Interactive Slide Preview & Context Enrichment:** Allows engineers to review extracted slides and inject custom AI presenter notes to steer document generation before synthesis.
+- **Client Logo Embedding:** Upload customer logos alongside presentations to embed branded imagery into the document cover page and headers.
+
+### ⚙️ 2. Final Configuration Document Generator
+- **Live Azure Tenant Auditing:** Connects interactively to client Azure tenants using Microsoft Entra ID (MSAL with `https://management.azure.com/user_impersonation` scope) or guest tenant delegation.
+- **Interactive ARM Resource Explorer:** Hierarchical tree navigator displaying Subscriptions, Resource Groups, and Resources with real-time leaf counting, search query filtering, and recursive node selection.
+- **Deep Blade Configuration Extraction:** Automatically inspects and formats live resource configurations (App Service Plans, Web/Function Apps, Storage Accounts, Cosmos DB, Azure AI Services, Foundry Projects, Virtual Networks, Key Vaults, and more).
+- **Security-First Data Sanitization:** Automatically masks sensitive attributes, credentials, and connection secrets during extraction.
+- **AI-Powered Service Overviews:** Microsoft Foundry Writer Agent authors bespoke, executive-level summaries for each Azure service type present in the deployment.
+- **Corporate Styling & Front Matter:** Generates formal Word documents based on corporate templates (`enfrasys_template.docx`), including executive overviews, document control tables, and revision history.
+
+### 📊 3. Executive Analytics Dashboard
+- **Financial & Operational KPIs:** Live tracking of total documents generated, total AI expenditure in dual currency (**MYR** and **USD**), and total tokens consumed.
+- **Interactive Trend Charts:** Monthly historical trend area charts powered by **Recharts**, with instant toggles between Financial Spending, Document Count, and Token Volume.
+- **Document Type & AI Model Breakdown:** Visual breakdown of Design Documents vs. Final Configuration documents, along with token distribution across Vision AI, LLM / Agents, and Content Understanding.
+- **Annual Filtering & Dynamic Recalculation:** Historical reporting filtered by calendar year.
+- **Recent Generation Feed:** Real-time summary table of recent generation tasks with status tags, dual-currency cost indicators, and one-click access to document review.
+
+### 🔐 4. Enterprise Authentication & Security
+- **Microsoft Entra ID (SSO):** Enterprise authentication powered by `next-auth` and `@azure/msal-browser`.
+- **User Session & Profile Management:** Displays authenticated user identity, email, and avatar in the navigation header with a secure logout confirmation modal.
+- **Configurable Auth Bypass:** Set `NEXT_PUBLIC_DISABLE_AUTH=true` for local offline development, testing, or demonstrations without requiring active Entra ID tenant registration.
+
+### 💰 5. Dynamic Pricing & Cost Snapshot Locking
+- **Configurable Pricing Settings:** Live configuration page (`/settings`) to adjust token pricing rates for GPT-4o Vision, GPT-4.1 Agents, Content Understanding pages, and USD-to-MYR foreign exchange rates.
+- **Locked Generation Snapshots:** Calculates and permanently locks a `cost_summary` snapshot at document completion/failure time to ensure historical billing integrity even if future pricing rates change.
+- **Backward-Compatible Cost Resolver:** Fallback resolution utility (`lib/cost.ts`) dynamically recalculates legacy tasks that lack locked snapshots.
+
+### 🗄️ 6. Cloud Persistence & Data Lifecycle Management
+- **Azure Blob Storage & Cosmos DB:** Generated documents (`.docx`, `.md`, thumbnails) are persisted to Azure Blob Storage, while comprehensive task metadata and audit logs are recorded in Azure Cosmos DB NoSQL containers.
+- **Soft-Delete Architecture:** Deleting a document from the History view marks the Cosmos DB record as `isDeleted: true` and cleans up cloud blob storage to eliminate unnecessary hosting costs, while preserving financial analytics on the Executive Dashboard.
+- **Automated Disk Cleanup:** Cleans up local scratch files and temporary LibreOffice profiles after upload to prevent App Service disk exhaustion.
+
+---
+
+## 🏗️ System Architecture
+
+```
+┌──────────────────────────────────────────────────────────────────────────────────┐
+│                               NEXT.JS FRONTEND                                   │
+│  - App Router: Dashboard (/dashboard), Generator (/generate/*), History, Settings│
+│  - Ant Design UI, Recharts Analytics, MSAL Tenant Connector, docx-preview        │
+└───────────────────────┬──────────────────────────────────┬───────────────────────┘
+                        │ HTTP / REST                      │ Entra ID Token (ARM)
+                        ▼                                  ▼
+┌──────────────────────────────────────────────┐   ┌───────────────────────────────┐
+│              FASTAPI BACKEND                 │   │     AZURE RESOURCE MANAGER    │
+│  - python-backend-dev / test / prod          │   │  - Subscriptions              │
+│  - Content Extraction & LibreOffice / Pandoc │   │  - Resource Groups            │
+│  - Agent Pipeline & Docx Synthesizer         │   │  - Live Resource Blades       │
+└───────┬──────────────────────────────┬───────┘   └───────────────────────────────┘
+        │                              │
+        ▼                              ▼
+┌──────────────────────────────┐   ┌───────────────────────────────────────────────┐
+│     AZURE AI ECOSYSTEM       │   │           PERSISTENCE & STORAGE               │
+│  - Microsoft Foundry Agents  │   │  - Azure Cosmos DB (tasks, settings)          │
+│  - Azure OpenAI (GPT-4o)     │   │  - Azure Blob Storage (docx, md, thumbnails)  │
+│  - AI Content Understanding  │   └───────────────────────────────────────────────┘
+└──────────────────────────────┘
+```
+
+1. **Frontend (Next.js 16 App Router):** Manages user interfaces, file uploads, Azure Entra ID authentication, live task progress polling, in-browser document previews, the analytics dashboard, and settings.
+2. **Backend (FastAPI):** Exposes asynchronous REST endpoints managing task lifecycles, orchestrating multi-modal Azure AI services, processing documents with LibreOffice and Pandoc, querying ARM REST APIs, and uploading artifacts.
+3. **Azure Cosmos DB (NoSQL API):** Holds two containers:
+   - `tasks`: Records task execution states, slide metadata, raw cost metrics, locked `cost_summary` snapshots, and soft-delete indicators (`isDeleted`).
+   - `settings`: Stores global pricing rates, per-model costs, and USD/MYR currency exchange rates.
+4. **Azure Blob Storage:** Stores generated documents (`.docx`), markdown source files (`.md`), slide thumbnails, and client logos with SAS-backed download capabilities.
+5. **Microsoft Foundry & Azure AI Services:** Orchestrator and Writer agents construct document outlines and write comprehensive technical content, supplemented by Vision AI analysis and Content Understanding parsing.
+
+---
 
 ## 💻 Tech Stack
-- **Frontend:** [Next.js](https://nextjs.org/) (React Framework), Ant Design, Bootstrap
-- **Backend API:** [FastAPI](https://fastapi.tiangolo.com/), Uvicorn
-- **Document Processing:** `python-pptx`, `python-docx`, PyMuPDF (`fitz`), Pandoc
-- **AI Orchestration:** Microsoft Foundry (Agentic AI Architecture)
-- **Vision & Extraction:** Azure OpenAI (GPT-4o Vision), Azure AI Content Understanding
-- **Database:** [Azure Cosmos DB](https://learn.microsoft.com/en-us/azure/cosmos-db/) (NoSQL) — `@azure/cosmos` (frontend), `azure-cosmos` (backend)
-- **Storage:** [Azure Blob Storage](https://learn.microsoft.com/en-us/azure/storage/blobs/) — `azure-storage-blob` (backend)
-- **Deployment:** Docker, Azure Web App (Linux), [Vercel.com](https://vercel.com/)
+
+| Layer | Technologies |
+|---|---|
+| **Frontend** | [Next.js](https://nextjs.org/) 16 (React 19), [Ant Design](https://ant.design/), Bootstrap 5, [Recharts](https://recharts.org/), `docx-preview`, NextAuth.js, MSAL Browser (`@azure/msal-browser`) |
+| **Backend API** | [FastAPI](https://fastapi.tiangolo.com/), Uvicorn, Python 3.11 |
+| **Document Processing** | `python-pptx`, `python-docx`, PyMuPDF (`fitz`), Pandoc (`pypandoc`), LibreOffice (soffice headless) |
+| **AI Orchestration** | Microsoft Foundry (Agentic AI Architecture), Azure AI Projects SDK |
+| **Vision & Extraction** | Azure OpenAI (GPT-4o Vision), Azure AI Content Understanding |
+| **Database & Cloud Storage** | [Azure Cosmos DB](https://learn.microsoft.com/en-us/azure/cosmos-db/) (`@azure/cosmos`, `azure-cosmos`), [Azure Blob Storage](https://learn.microsoft.com/en-us/azure/storage/blobs/) (`azure-storage-blob`) |
+| **Cloud Hosting & Deployment**| Docker, Azure Web App for Containers (Linux), Vercel |
+
+---
 
 ## 📋 Prerequisites
-Before setting up the project locally, ensure you have the following installed:
-- [Node.js](https://nodejs.org/en/) (v18 or higher)
-- [Python](https://www.python.org/) (v3.9 or higher)
-- [LibreOffice](https://www.libreoffice.org/) (required for PPTX to PDF thumbnail conversion)
-- An active Azure Subscription with the following resources provisioned:
-  - **Microsoft Foundry** (Azure OpenAI endpoints for GPT-4o and GPT-4.1)
-  - **Azure AI Content Understanding** resource
-  - **Azure Cosmos DB** account (NoSQL API) with a database named `design-doc-generator` containing `tasks` and `settings` containers
-  - **Azure Storage Account** with a Blob container (e.g., `dev-designdocument-storage`)
+
+Ensure the following tools and services are available before running the application:
+
+1. **Local Development Environment:**
+   - **Node.js:** v18.0.0 or higher (v20+ recommended)
+   - **Python:** v3.10 or v3.11
+   - **LibreOffice:** Required for converting `.pptx` slides into high-resolution PDF thumbnails (`soffice` must be accessible on PATH or in standard install locations).
+   - **Pandoc:** Required for markdown-to-docx compilation.
+
+2. **Azure Cloud Resources:**
+   - **Microsoft Foundry / Azure OpenAI:** Endpoints with deployments for GPT-4o (Vision) and GPT-4.1 (Orchestrator and Writer agents).
+   - **Azure AI Content Understanding:** Provisioned resource endpoint and API key.
+   - **Azure Cosmos DB:** NoSQL account with a database named `design-doc-generator` and containers:
+     - `tasks` (Partition key: `/taskId` or `/id`)
+     - `settings` (Partition key: `/id`)
+   - **Azure Blob Storage:** Storage account with container (e.g., `dev-enfrasysdocgen-storage` / `prod-enfrasysdocgen-storage`).
+   - **Microsoft Entra ID App Registrations:**
+     - Primary App Registration for User Authentication (NextAuth).
+     - Delegated App Registration with `https://management.azure.com/user_impersonation` scope for customer tenant ARM resource inspection (MSAL).
+
+---
 
 ## ⚙️ Environment Variables
 
-### Backend (`python-backend-dev/.env`)
-Create a `.env` file in the backend directory and configure the following variables:
+### 1. Backend (`python-backend-dev/.env`)
+
+Create a `.env` file inside `python-backend-dev/`:
+
 ```env
-# Azure OpenAI Vision Settings
-AZURE_OPENAI_ENDPOINT="<your-vision-endpoint>"
-AZURE_OPENAI_KEY="<your-vision-key>"
-AZURE_OPENAI_DEPLOYMENT_NAME="<your-vision-deployment-name-e.g-gpt-4o>"
-
-# Microsoft Foundry Agentic Settings
-AGENT_OPENAI_ENDPOINT="<your-agent-endpoint>"
-AGENT_OPENAI_KEY="<your-agent-key>"
-AGENT_ASSISTANT_ID="<your-agent-assistant-id>"
-ORCHESTRATOR_DEPLOYMENT="<your-orchestrator-deployment-name-e.g-gpt-4.1>"
-WRITER_DEPLOYMENT="<your-writer-deployment-name-e.g-gpt-4.1>"
-
-# Azure AI Content Understanding
-CONTENT_UNDERSTANDING_ENDPOINT="<your-cu-endpoint>"
+# ─── Azure AI Content Understanding ───
+CONTENT_UNDERSTANDING_ENDPOINT="https://<your-cu-resource>.cognitiveservices.azure.com"
 CONTENT_UNDERSTANDING_KEY="<your-cu-key>"
 
-# Azure Blob Storage
-AZURE_STORAGE_CONNECTION_STRING="<your-storage-connection-string>"
-AZURE_BLOB_CONTAINER_NAME="<your-blob-container-name>"
+# ─── Azure OpenAI Vision Model ───
+AZURE_OPENAI_ENDPOINT="https://<your-vision-resource>.openai.azure.com"
+AZURE_OPENAI_KEY="<your-vision-key>"
+AZURE_OPENAI_DEPLOYMENT_NAME="gpt-4o"
 
-# Azure Cosmos DB (Task Persistence)
-COSMOS_DB_URI="<your-cosmos-db-uri>"
-COSMOS_DB_KEY="<your-cosmos-db-key>"
+# ─── Microsoft Foundry Agentic Architecture ───
+AGENT_OPENAI_ENDPOINT="https://<your-foundry-resource>.services.ai.azure.com/api/projects/<project-name>"
+AGENT_OPENAI_KEY="<your-foundry-key>"
+ORCHESTRATOR_DEPLOYMENT="gpt-4.1"
+WRITER_DEPLOYMENT="gpt-4.1"
+AGENT_ASSISTANT_ID="<your-orchestrator-agent-id>"
+FINAL_CONFIG_AGENT_ID="enfrasys-final-config-writer:2"
+
+# ─── Azure Blob Storage ───
+AZURE_STORAGE_CONNECTION_STRING="DefaultEndpointsProtocol=https;AccountName=...;AccountKey=...;EndpointSuffix=core.windows.net"
+AZURE_BLOB_CONTAINER_NAME="dev-enfrasysdocgen-storage"
+
+# ─── Azure Cosmos DB (Task Persistence & Settings) ───
+COSMOS_DB_URI="https://<your-cosmos-account>.documents.azure.com:443/"
+COSMOS_DB_KEY="<your-cosmos-key>"
 COSMOS_DB_DATABASE="design-doc-generator"
 COSMOS_DB_TASKS_CONTAINER="tasks"
+COSMOS_DB_SETTINGS_CONTAINER="settings"
+
+# ─── Environment Prefix & Directory Config ───
+ENV_PREFIX="dev-"
+OUTPUT_DIR="outputs"
+CORS_ORIGINS="http://localhost:3000"
 ```
 
-### Frontend (`nextjs-frontend/.env.local`)
-Create a `.env.local` file in the frontend directory:
-```env
-# Backend API URL
-NEXT_PUBLIC_API_URL="http://localhost:8000"
+### 2. Frontend (`nextjs-frontend/.env.local`)
 
-# Azure Cosmos DB (for Settings & History API routes)
-COSMOS_DB_URI="<your-cosmos-db-uri>"
-COSMOS_DB_KEY="<your-cosmos-db-key>"
+Create a `.env.local` file inside `nextjs-frontend/`:
+
+```env
+# ─── Backend API URL ───
+NEXT_PUBLIC_API_URL=http://localhost:8000
+
+# ─── Azure Cosmos DB (Direct Client for Dashboard, History & Settings) ───
+COSMOS_DB_URI="https://<your-cosmos-account>.documents.azure.com:443/"
+COSMOS_DB_KEY="<your-cosmos-key>"
 COSMOS_DB_DATABASE="design-doc-generator"
 COSMOS_DB_SETTINGS_CONTAINER="settings"
 COSMOS_DB_TASKS_CONTAINER="tasks"
+
+# ─── Application Authentication (Microsoft Entra ID / NextAuth) ───
+ENFRASYS_APPLICATION_CLIENT_ID="<your-app-client-id>"
+ENFRASYS_DIRECTORY_TENANT_ID="<your-directory-tenant-id>"
+ENFRASYS_CLIENT_SECRET_VALUE="<your-client-secret-value>"
+NEXTAUTH_URL="http://localhost:3000"
+NEXTAUTH_SECRET="<generate-random-secret-key>"
+
+# ─── Client Tenant ARM Connection (MSAL) ───
+NEXT_PUBLIC_AZURE_CLIENT_ID="<your-msal-client-id>"
+
+# ─── Authentication Bypass Toggle ───
+# Set to "true" to bypass Entra ID login during local development.
+# Set to "false" in production to enforce Microsoft SSO.
+NEXT_PUBLIC_DISABLE_AUTH=true
 ```
+
+---
 
 ## 🚀 Local Setup
 
 #### **1. Clone the repository:**
-```cmd
+```bash
 git clone https://github.com/Muhammad-Idzhans/design-document-converter.git
 cd design-document-converter
 ```
 
 #### **2. Start the Backend (FastAPI):**
-```cmd
+```bash
 cd python-backend-dev
-pip install -r requirements.txt
-python app-dev.py
+pip install -r ../python-backend-prod/requirements.txt
+python app_dev.py
 ```
+> The FastAPI server starts locally at `http://localhost:8000`. You can verify health via `http://localhost:8000/api/health`.
 
 #### **3. Start the Frontend (Next.js):**
-Open a new terminal window:
-```cmd
+In a new terminal:
+```bash
 cd nextjs-frontend
 npm install
 npm run dev
 ```
+> The application will be accessible at [http://localhost:3000](http://localhost:3000).
 
-#### **4. Access the application:**
-Open [http://localhost:3000](http://localhost:3000) in your web browser.
+---
 
-## ☁️ **[Backend]** Deployment to Azure Web App
-The backend is packaged as a Docker container and hosted on Azure Web App for reliable deployment.
+## ☁️ Deployment Guide
 
-#### **1. Build and Push the Docker Image:**
-First, build the Docker image using the provided `Dockerfile` and push it to your public Docker Hub registry.
-```cmd
-cd python-backend-prod
-docker build -t <your-docker-username>/<image-name>:latest .
-docker push <your-docker-username>/<image-name>:latest
+The platform separates backend workloads into three environments:
+- **`python-backend-dev`**: Local development workspace.
+- **`python-backend-test`**: Containerized testing environment deployed to Azure Web App.
+- **`python-backend-prod`**: Containerized production environment deployed to Azure Web App.
+
+### 1. Build and Push Docker Containers
+
+#### **Testing Deployment:**
+```bash
+cd python-backend-test
+docker build --no-cache -t idzhans01/enfrasys-doc-gen:test .
+docker push idzhans01/enfrasys-doc-gen:test
 ```
 
-#### **2. Create the Azure Web App**
-In the Microsoft Azure Portal, create a new Web App. In the Basics tab, apply the following settings:
-- **Publish**: Container
+#### **Production Deployment:**
+```bash
+cd python-backend-prod
+docker build --no-cache -t idzhans01/enfrasys-doc-gen:latest .
+docker push idzhans01/enfrasys-doc-gen:latest
+```
+
+### 2. Azure Web App Configuration (Linux Container)
+
+Create or configure an **Azure App Service (Linux Web App)** with the following settings:
+- **Publish:** Container
 - **Operating System:** Linux
-- **Region:** Choose a region (e.g., Southeast Asia)
-- **Linux Plan:** P0v3 (Recommended)
+- **Plan:** P0v3 or higher (Recommended for memory-intensive Pandoc and LibreOffice operations)
+- **Container Registry:** Docker Hub (`idzhans01/enfrasys-doc-gen:latest` or `test`)
+- **Port:** `8000`
 
-#### **3. Configure Container Settings**
-Next, navigate to the Container tab during the setup process and configure it to pull your image from Docker Hub:
-- **Image Source:** Other Container Registries
-- **Access Type:** Public
-- **Registry server URL:** https://index.docker.io
-- **Image and tag:** `<your-docker-username>/<image-name>:latest`
-- **Port:** 8000
-
-#### **4. Configure Environment Variables:**
-Navigate to **Settings -> Environment variables** in your Web App.
-First, add all the standard variables from your local `.env` file (e.g., endpoints, keys).
-Next, add the following Azure-specific App Service variables to ensure the container routes correctly and saves files persistently:
+#### **Required Azure App Service Application Settings:**
 
 | Variable | Value | Purpose |
 |---|---|---|
-| `WEBSITES_PORT` | `8000` | Routes traffic to the FastAPI server |
-| `WEBSITES_ENABLE_APP_SERVICE_STORAGE` | `true` | Enables persistent file storage |
-| `OUTPUT_DIR` | `/home/site/wwwroot/outputs` | Sets the output directory for generated files |
+| `WEBSITES_PORT` | `8000` | Routes external HTTP traffic to FastAPI |
+| `WEBSITES_ENABLE_APP_SERVICE_STORAGE` | `true` | Mounts persistent disk volume |
+| `OUTPUT_DIR` | `/home/site/wwwroot/outputs` | Stores temporary generation scratch files |
 | `AZURE_STORAGE_CONNECTION_STRING` | `<your-connection-string>` | Connects to Azure Blob Storage |
-| `AZURE_BLOB_CONTAINER_NAME` | `<your-container-name>` | Specifies the Blob container |
+| `AZURE_BLOB_CONTAINER_NAME` | `prod-enfrasysdocgen-storage` | Specifies active storage container |
 | `COSMOS_DB_URI` | `<your-cosmos-uri>` | Connects to Azure Cosmos DB |
-| `COSMOS_DB_KEY` | `<your-cosmos-key>` | Authenticates with Cosmos DB |
-| `COSMOS_DB_DATABASE` | `design-doc-generator` | Specifies the Cosmos DB database |
-| `COSMOS_DB_TASKS_CONTAINER` | `tasks` | Specifies the tasks container |
+| `COSMOS_DB_KEY` | `<your-cosmos-key>` | Cosmos DB primary key |
+| `COSMOS_DB_DATABASE` | `design-doc-generator` | Cosmos DB database name |
+| `COSMOS_DB_TASKS_CONTAINER` | `tasks` | Container storing task records |
+| `COSMOS_DB_SETTINGS_CONTAINER` | `settings` | Container storing pricing configurations |
+| `CONTENT_UNDERSTANDING_ENDPOINT` | `<cu-endpoint>` | Azure Content Understanding endpoint |
+| `CONTENT_UNDERSTANDING_KEY` | `<cu-key>` | Azure Content Understanding key |
+| `AZURE_OPENAI_ENDPOINT` | `<vision-endpoint>` | Azure OpenAI Vision endpoint |
+| `AZURE_OPENAI_KEY` | `<vision-key>` | Azure OpenAI Vision key |
+| `AZURE_OPENAI_DEPLOYMENT_NAME` | `gpt-4o` | Vision deployment name |
+| `AGENT_OPENAI_ENDPOINT` | `<agent-endpoint>` | Microsoft Foundry project endpoint |
+| `AGENT_OPENAI_KEY` | `<agent-key>` | Microsoft Foundry project API key |
+| `ORCHESTRATOR_DEPLOYMENT` | `gpt-4.1` | Orchestrator model deployment |
+| `WRITER_DEPLOYMENT` | `gpt-4.1` | Writer model deployment |
+| `AGENT_ASSISTANT_ID` | `<agent-id>` | Design doc orchestrator ID |
+| `FINAL_CONFIG_AGENT_ID` | `enfrasys-final-config-writer:2` | Final config writer agent ID |
+| `CORS_ORIGINS` | `https://your-frontend-domain.com` | Whitelists frontend domain |
 
-#### **5. Enable "Always On":**
-To prevent the container from spinning down and causing cold-start delays:
-- Navigate to **Settings -> Configuration** (or **General settings**).
-- Locate the **Always On** toggle and set it to **On**.
-- Click **Save**.
+> [!TIP]
+> Make sure **Always On** is enabled under **Settings -> Configuration -> General settings** to eliminate container cold-start latency.
 
-#### **6. Restart and Verify:**
-Navigate to the Web App's **Overview** page and click **Restart**. Wait a few moments, then check the Log Stream or navigate to the provided Azure URL to ensure the container has successfully started and is ready to process documents.
+### 3. Frontend Deployment (Vercel or Azure Web App)
+Deploy the `nextjs-frontend` directory to **Vercel** or an **Azure Web App (Node.js)**, ensuring all variables from `.env.local` are supplied in the hosting environment settings.
 
-## 🖱️ Usage Guide
+---
 
-**1. Upload Presentation**
-<!-- TODO: Replace with updated screenshot -->
-![Upload PPTX file to the UI](media/designDocumentConverter-upload.png)
-- Navigate to the frontend application.
-- Drag and drop your `.pptx` design deck into the upload area or click the **"Browse Files"** button to select a file.
-- Optionally, upload a client logo to be embedded in the final design document.
-- Then, click the **"Next: Preview Slides"** button to continue.
+## 🖱️ User & Feature Guide
 
-**2. Processing & Extraction**
-<!-- TODO: Replace with updated screenshot -->
-![Preview Processed slides](media/designDocumentConverter-preview.png)
-![Edit and add AI context](media/designDocumentConverter-previewContext.png)
-- Once uploaded, the backend will initiate a background process to extract images, content and keynotes from the PPTX file.
-- The UI will display a preview of extracted data from each slides.
-- Optionally, you may click on of the slides to add extra context to be included in the design document.
-- Once you ready, you can click the **"Start AI Processing"** button at the top right corner to continue.
+### 1. Authentication & Navigation
+- Access the platform via your browser. When Microsoft Entra ID authentication is enabled, click **"Sign in with Microsoft"** to authenticate using your corporate credentials.
+- Use the collapsible left navigation sidebar to access:
+  - **Dashboard:** Overall operational metrics, financial spending, and analytics.
+  - **Generate -> Design Document:** Slide deck to Word document converter.
+  - **Generate -> Final Configuration:** Azure live tenant audit to Word document converter.
+  - **History:** Searchable ledger of all past generated documents.
+  - **Settings:** Configurable AI model pricing and currency exchange rates.
 
-**3. Processing Begins**
-<!-- TODO: Replace with updated screenshot -->
-![Processing in Progress](media/designDocumentConverter-loading.png)
-- Once you click **"Start AI Processing"**, you will be redirected to a new page where you can monitor the processing status.
-- Click **"Preview Generated Document"** to view the processed document.
+### 2. Design Document Generator Workflow
+1. **Upload Presentation:** Navigate to `/generate/design-document`. Drag and drop your `.pptx` architecture deck and optionally upload a client logo.
+2. **Slide Previews & AI Context:** Review extracted slides, speaker notes, and detected diagrams. Click on individual slides to provide additional presenter context or instructions for the AI writer.
+3. **Trigger Generation:** Click **"Start AI Processing"**. The multi-agent pipeline extracts content, analyzes visual diagrams with GPT-4o Vision, structures the Table of Contents, writes sections, compiles the markdown, and generates the final styled `.docx`.
+4. **Document Review & Download:** View the document rendered in-browser via `docx-preview`. Inspect the dual-currency cost breakdown, optionally rename the document, and download the `.docx` file.
 
-**4. Final Review & Download**
-<!-- TODO: Replace with updated screenshot -->
-![Preview Generated Document](media/designDocumentConverter-download.png)
-- Review the generated document preview rendered directly in the browser.
-- **Cost Estimation:** View the estimated price for generating the document in both MYR and USD, based on your user-configured pricing settings.
-- **Rename:** Optionally rename the document to your preferred title.
-- Download your fully formatted, bespoke Solution Design Document in `.docx` format.
+### 3. Final Configuration Document Generator Workflow
+1. **Connect Client Tenant:** Navigate to `/generate/final-config`. Click **"Connect to Azure"** to authenticate to the customer tenant via MSAL (guest domain or tenant ID supported).
+2. **Browse & Select Resources:** Explore the interactive ARM tree. Expand subscriptions and resource groups to select the specific deployed resources to document.
+3. **Configure Project Information:** Enter the Project Title, Client Name, and upload an optional client logo.
+4. **Generate & Audit:** Click **"Start Generation"**. The backend queries live ARM endpoints, extracts resource configuration blades, invokes Foundry AI agents to write executive service overviews, and builds the formal Word configuration document.
 
-**5. Generation History**
-<!-- TODO: Add screenshot of History page -->
-![Generation History Dashboard](media/designDocumentConverter-history.png)
-- Navigate to the **History** tab to view all previously generated documents.
-- The table displays: Task ID, Document Name, Document Type, Date & Time, Status, and Cost (RM & USD).
-- Click the **⋯** (three-dot) menu on any row to:
-  - **👁 View Document** — Opens the document in a read-only review page.
-  - **⬇ Download Document** — Downloads the `.docx` directly from Azure Blob Storage.
-  - **🗑 Delete Document** — Permanently removes the record from Cosmos DB and deletes associated files from Blob Storage.
+### 4. Executive Dashboard
+- Review overall document production volume, total expenditure in MYR/USD, and total tokens consumed.
+- Analyze monthly spending trends, volume fluctuations, and token spikes via the interactive Recharts visualization.
+- Filter historical data by year and inspect generation counts by document category.
 
-**6. Settings**
-<!-- TODO: Add screenshot of Settings page -->
-![Settings Page](media/designDocumentConverter-settings.png)
-- Navigate to the **Settings** tab to configure AI pricing rates.
-- Adjust the per-token rates for GPT-4o Vision, GPT-4.1, Content Understanding, and the USD-to-MYR exchange rate.
-- These settings are stored in Azure Cosmos DB and are used to dynamically calculate generation costs across the Review and History pages.
+### 5. Document History & Soft-Delete Management
+- Access `/history` to view all completed and in-progress documents.
+- Review document names, document types, creation timestamps, and locked cost breakdowns.
+- Use the row action menu (⋯) to:
+  - **View Document:** Open the interactive review page for past documents.
+  - **Download Document:** Directly download the `.docx` artifact from Azure Blob Storage.
+  - **Delete Document:** Soft-deletes the record in Cosmos DB (`isDeleted: true`) and purges the blob from storage to optimize storage costs while keeping dashboard analytics intact.
+
+### 6. Pricing & Currency Settings
+- Access `/settings` to adjust per-token pricing for Vision models, Foundry LLM agents, Content Understanding page rates, and the USD-to-MYR currency conversion rate.
+- Changes are saved immediately to Cosmos DB and govern subsequent generation tasks.
 
 ---
 
 ## 📁 Project Structure
+
 ```
 design-document-converter/
-├── nextjs-frontend/           # Next.js frontend application
+├── nextjs-frontend/                         # Next.js 16 Web Application (Frontend)
 │   ├── app/
-│   │   ├── api/               # Server-side API routes (history, settings, tasks)
-│   │   ├── history/           # History dashboard page
-│   │   ├── settings/          # Pricing settings page
-│   │   └── tasks/[taskId]/    # Task processing & review pages
-│   └── components/            # Reusable UI components
-├── python-backend-dev/        # Development backend (local testing)
-├── python-backend-test/       # Test backend (Azure test deployment)
-├── python-backend-prod/       # Production backend (Azure prod deployment)
-├── media/                     # README screenshots
-└── sample-testing-document/   # Sample PPTX files for testing
+│   │   ├── (authenticated)/                 # Authenticated application layout & routes
+│   │   │   ├── dashboard/page.tsx           # Executive analytics & spending dashboard
+│   │   │   ├── generate/
+│   │   │   │   ├── design-document/         # Design doc upload & task workflow
+│   │   │   │   └── final-config/            # Final config ARM explorer & workflow
+│   │   │   ├── history/                     # History table & [taskId] review routes
+│   │   │   └── settings/                    # Pricing & currency settings page
+│   │   ├── api/                             # Next.js Server-side API routes
+│   │   │   ├── auth/[...nextauth]/          # Microsoft Entra ID authentication endpoint
+│   │   │   ├── history/                     # History retrieval API (Cosmos DB)
+│   │   │   ├── settings/                    # Pricing settings API (Cosmos DB)
+│   │   │   └── tasks/[taskId]/              # Task deletion & proxy API
+│   │   ├── layout.tsx                       # Root layout & providers
+│   │   └── page.tsx                         # Landing / Entra ID login page
+│   ├── components/                          # Reusable UI components
+│   │   ├── auth/NextAuthProvider.tsx        # NextAuth session context provider
+│   │   ├── layout/                          # Global Header & collapsible Sidebar
+│   │   └── tasks/                           # SetupView, ProcessingView, ReviewView
+│   ├── lib/
+│   │   ├── cost.ts                          # Dual-currency cost resolution & formatting
+│   │   └── msal.ts                          # Azure MSAL client authentication setup
+│   ├── middleware.ts                        # Route protection & auth bypass middleware
+│   └── package.json
+│
+├── python-backend-dev/                      # Local Development Backend (FastAPI)
+│   ├── app_dev.py                           # Development FastAPI application entry point
+│   ├── config.py                            # Shared configuration, paths & clients
+│   ├── design_doc_agents.py                 # Design Doc AI extraction & Foundry agents
+│   ├── final_config_agents.py               # Final Config ARM extraction & blade formatters
+│   ├── final_config_docx.py                 # Word docx builder for Final Config
+│   ├── doc_styles.py                        # Enfrasys Word styling & XML formats
+│   ├── pricing.py                           # Cost snapshot calculations & DB loaders
+│   ├── task_manager.py                      # Task state manager & Blob upload handler
+│   └── migrate_is_deleted.py                # Cosmos DB soft-delete backfill script
+│
+├── python-backend-test/                     # Staging / Test Backend (Docker)
+│   ├── app_test.py                          # Test FastAPI entry point
+│   ├── Dockerfile                           # Docker configuration for test container
+│   └── requirements.txt
+│
+├── python-backend-prod/                     # Production Backend (Docker)
+│   ├── app.py                               # Production FastAPI entry point
+│   ├── Dockerfile                           # Production Docker container definition
+│   └── requirements.txt
+│
+├── scripts/                                 # Database & Maintenance Scripts
+│   └── migrate_cosmos_tasks.py              # Safe Cosmos DB cleanup & backfill tool
+│
+├── Documentation/                           # User Documentation & Reference
+│   ├── [Tutorial] Design Document Generator v1.docx
+│   └── [Tutorial] Design Document Generator v2.docx
+│
+├── media/                                   # Application screenshots & UI diagrams
+├── sample-testing-document/                 # Test PowerPoint presentations
+└── deployment-command.txt                   # Quick-reference Docker build commands
+```
+
+---
+
+## 🛠️ Database & Maintenance Scripts
+
+### Soft-Delete & Task Migration
+To ensure that existing tasks in Azure Cosmos DB properly support soft-deletion filtering on the History page while preserving metric reporting on the Dashboard:
+
+```bash
+# Dry run: previews tasks to update and creates a backup
+python scripts/migrate_cosmos_tasks.py
+
+# Execute: applies isDeleted=False backfill to existing tasks in Cosmos DB
+python scripts/migrate_cosmos_tasks.py --execute
 ```
 
 ---
 
 <div align="center">
-  <em>Developed for Enfrasys by Muhammad Idzhans Khairi</em>
+  <em>Developed for <strong>Enfrasys Consulting Sdn Bhd</strong> by <strong>Muhammad Idzhans Khairi</strong></em>
 </div>

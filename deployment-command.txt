@@ -1,0 +1,14 @@
+#For Testing Deployment:
+```
+cd python-backend-test
+docker build --no-cache -t <docker-username>/enfrasys-doc-gen:test .
+docker push idzhans01/enfrasys-doc-gen:test
+```
+
+
+# For Production Deployment:
+```
+cd python-backend-prod
+docker build --no-cache -t <docker-username>/enfrasys-doc-gen:latest .
+docker push idzhans01/enfrasys-doc-gen:latest
+```
