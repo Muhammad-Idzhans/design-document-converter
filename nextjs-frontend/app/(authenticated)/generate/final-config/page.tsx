@@ -1,6 +1,9 @@
 "use client";
-import React, { useState, useEffect, useMemo, useRef } from "react";
-import { Tree, Upload, Button, Input, Tag, Empty, Spin, Alert, Modal } from "antd";
+import { beginStageCConnection, finishStageCConnection, revokeStageCConnection,
+  stageCEnabled, startStageCGeneration } from "@/lib/m365-stage-c";
+import { EventType, type AccountInfo } from "@azure/msal-browser";
+import React, { useState, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
+import { Tree, Upload, Button, Input, Tag, Empty, Spin, Alert, Modal, Segmented } from "antd";
 import {
   PictureOutlined,
   CloudServerOutlined,
@@ -14,13 +17,29 @@ import {
   ExclamationCircleOutlined,
   FileTextOutlined,
   BankOutlined,
+  WindowsOutlined,
 } from "@ant-design/icons";
 import type { TreeDataNode } from "antd";
 import { useSession } from "next-auth/react";
+import EntraExplorer from "@/components/tasks/EntraExplorer";
+import ProcessingView from "@/components/tasks/ProcessingView";
+import IntuneDiagnosticPanel, { alertPolicySummary, groupPropertySummary, purviewPropertySummary } from "@/components/tasks/IntuneDiagnosticPanel";
+import { isDefenderCategory, isExchangeCategory, isPurviewCategory, localAlertPolicyDiagnosticEnabled, localDefenderEnabled,
+  localGroupPropertyDiagnosticEnabled, runGroupPropertyDiagnostic, localPurviewPropertyDiagnosticEnabled,
+  runPurviewPropertyDiagnostic,
+  localExchangeEnabled, localPurviewCollectionEnabled, runAlertPolicyDiagnostic, startEntraGeneration,
+  ALERT_POLICIES_CATEGORY, localAlertPolicyCollectionEnabled, localSharePointDiagnosticEnabled,
+  runSharePointAccessDiagnostic, localSharePointAdminDiagnosticEnabled, runSharePointAdminDiagnostic,
+  localSharePointAdminPopupDiagnosticEnabled, runSharePointAdminPopupDiagnostic, localSharePointAdminPopupReadsEnabled,
+  runSharePointAdminPopupReads, localSharePointOboDiagnosticEnabled, localSharePointOboReadsEnabled,
+  runSharePointOboDiagnostic, localSharePointSiteListValidationEnabled } from "@/lib/entra-final-config";
 import { useRouter } from "next/navigation";
 import { msalInstance, ARM_SCOPES, ensureMsalInitialized } from "@/lib/msal";
 
-const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+const subscribeCollectionAvailability = () => () => {};
+const accountKey = (account: AccountInfo | null) => account
+  ? JSON.stringify([account.homeAccountId, account.idTokenClaims?.tid?.toLowerCase(),
+    account.idTokenClaims?.oid?.toLowerCase()]) : null;
 
 // Helper to update a specific node in the tree with new children
 function updateTreeData(list: TreeDataNode[], key: React.Key, children: TreeDataNode[]): TreeDataNode[] {
@@ -106,11 +125,21 @@ export default function FinalConfigPage() {
   const [checkedKeys, setCheckedKeys] = useState<React.Key[]>([]);
   const [expandedKeys, setExpandedKeys] = useState<React.Key[]>([]);
   const [searchQuery, setSearchQuery] = useState("");
+
+  // ─── Active Source: Azure vs Microsoft 365 ────────────────────────────────
+  const [activeSource, setActiveSource] = useState<"azure" | "m365">("azure");
+
+  const [checkedM365Keys, setCheckedM365Keys] = useState<React.Key[]>([]);
+  const entraExport = useRef<AbortController | null>(null);
+  const stageCAccount = useRef<string | null>(null);
+  const [stageCConnectionWarning, setStageCConnectionWarning] = useState<string | null>(null);
+
   const [selectedLogo, setSelectedLogo] = useState<File | null>(null);
   const [logoPreviewUrl, setLogoPreviewUrl] = useState<string | null>(null);
   const [projectTitle, setProjectTitle] = useState("");
   const [clientName, setClientName] = useState("");
   const [isGenerating, setIsGenerating] = useState(false);
+  const [m365Collecting, setM365Collecting] = useState(false);
 
   const subsFetchedRef = useRef(false);
   // Guard: prevents double-fire (React StrictMode / rapid clicks) that causes
@@ -119,8 +148,49 @@ export default function FinalConfigPage() {
 
   const router = useRouter();
 
+  // Switch pill handler: keeps tenant connected, but clears selections from both tabs
+  const handleSourceChange = (newSource: "azure" | "m365") => {
+    if (newSource === activeSource) return;
+    if (entraExport.current) {
+      entraExport.current.abort();
+      setError(null);
+    }
+    setCheckedKeys([]);
+    setCheckedM365Keys([]);
+    setActiveSource(newSource);
+  };
+
   const handleGenerate = async () => {
-    if (!armToken || checkedKeys.length === 0 || !projectTitle || !clientName) return;
+    if (activeSource === "m365") {
+      if (!connectedTenant || !checkedM365Keys.length || !projectTitle || !clientName || entraExport.current) return;
+      const controller = new AbortController();
+      entraExport.current = controller;
+      setIsGenerating(true);
+      setError(null);
+      setM365Collecting(true);
+      try {
+        const form = new FormData();
+        form.append("projectTitle", projectTitle);
+        form.append("clientName", clientName);
+        form.append("selected", JSON.stringify(checkedM365Keys));
+        if (selectedLogo) form.append("logo", selectedLogo);
+        const taskId = await (stageCEnabled() ? startStageCGeneration : startEntraGeneration)(
+          connectedTenant.tenantId, form, controller.signal);
+        if (!controller.signal.aborted) {
+          router.push(`/generate/final-config/tasks/${taskId}/processing`);
+        }
+      } catch (cause) {
+        if (!controller.signal.aborted) {
+          setError(cause instanceof Error ? cause.message : "Could not generate the Entra document.");
+        }
+      } finally {
+        entraExport.current = null;
+        setIsGenerating(false);
+      }
+      return;
+    }
+    const selectedLeaves = checkedKeys.filter((k) => String(k).toLowerCase().startsWith("/subscriptions"));
+    if (!armToken || selectedLeaves.length === 0 || !projectTitle || !clientName) return;
 
     setIsGenerating(true);
     setError(null);
@@ -148,14 +218,13 @@ export default function FinalConfigPage() {
       formData.append("tenantId", connectedTenant?.tenantId || "");
       formData.append("armToken", freshToken || "");
 
-      const leafKeys = checkedKeys.filter((k) => String(k).toLowerCase().startsWith("/subscriptions"));
-      formData.append("checkedKeys", JSON.stringify(leafKeys));
+      formData.append("checkedKeys", JSON.stringify(selectedLeaves));
 
       if (selectedLogo) {
         formData.append("logo", selectedLogo);
       }
 
-      const res = await fetch(`${API_BASE_URL}/api/final-config/generate`, {
+      const res = await fetch(`/api/backend/final-config/generate`, {
         method: "POST",
         body: formData,
       });
@@ -180,7 +249,6 @@ export default function FinalConfigPage() {
   const allKeys = useMemo(() => collectAllKeys(treeData), [treeData]);
   const filteredTreeData = useMemo(() => filterTree(treeData, searchQuery), [treeData, searchQuery]);
 
-  // ─── Initialize MSAL ONCE on mount + clear any stuck interaction state ──────
   useEffect(() => {
     let mounted = true;
     (async () => {
@@ -192,7 +260,7 @@ export default function FinalConfigPage() {
 
         // Restore an existing session if the user already connected earlier.
         const accounts = msalInstance.getAllAccounts();
-        if (accounts.length > 0) {
+        if (accounts.length > 0 && !stageCEnabled()) {
           msalInstance.setActiveAccount(accounts[0]);
         }
       } catch (e) {
@@ -207,6 +275,125 @@ export default function FinalConfigPage() {
     };
   }, []);
 
+  useEffect(() => {
+    type PilotWindow = Window & { runIntuneReadPilot?: () => Promise<unknown> };
+    const pilotWindow = window as PilotWindow;
+    if (process.env.NEXT_PUBLIC_INTUNE_READ_PILOT !== "1" || window.location.origin !== "http://localhost:3000" || !connectedTenant) return;
+    pilotWindow.runIntuneReadPilot = async () => {
+      await ensureMsalInitialized();
+      const account = msalInstance.getActiveAccount();
+      const selectedOid = account?.idTokenClaims?.oid;
+      const selectedTid = account?.idTokenClaims?.tid;
+      if (!account || !selectedOid || !selectedTid || selectedTid.toLowerCase() !== connectedTenant.tenantId.toLowerCase()
+          || account.username !== connectedTenant.username) {
+        return { detail: "The selected Intune account or tenant could not be verified." };
+      }
+      try {
+        const tokenResult = await msalInstance.acquireTokenSilent({
+          account,
+          authority: `https://login.microsoftonline.com/${connectedTenant.tenantId}`,
+          scopes: ["https://graph.microsoft.com/DeviceManagementConfiguration.Read.All",
+            "https://graph.microsoft.com/DeviceManagementApps.Read.All"],
+          forceRefresh: true,
+          storeInCache: { accessToken: false, idToken: false, refreshToken: false },
+        });
+        if (tokenResult.account?.homeAccountId !== account.homeAccountId
+            || tokenResult.tenantId?.toLowerCase() !== connectedTenant.tenantId.toLowerCase()) {
+          return { detail: "The delegated Intune token account did not match the selection." };
+        }
+        const response = await fetch("/api/m365/intune/read-pilot", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Intune-Selected-Tenant": connectedTenant.tenantId,
+            "X-Intune-Selected-Operator": selectedOid },
+          body: JSON.stringify({ tenant: connectedTenant.tenantId, token: tokenResult.accessToken }),
+          cache: "no-store",
+        });
+        return await response.json();
+      } catch {
+        return { detail: "The selected account could not silently acquire the approved delegated Graph scopes." };
+      }
+    };
+    return () => { delete pilotWindow.runIntuneReadPilot; };
+  }, [connectedTenant]);
+
+  // One-shot SharePoint AllSites.Read feasibility diagnostic (2026-12-14): console only, no button, default off.
+  useEffect(() => {
+    type DiagnosticWindow = Window & { runSharePointAccessDiagnostic?: (adminHost: string) => Promise<unknown> };
+    const diagnosticWindow = window as DiagnosticWindow;
+    if (!localSharePointDiagnosticEnabled() || !connectedTenant) return;
+    diagnosticWindow.runSharePointAccessDiagnostic = async (adminHost: string) => {
+      await ensureMsalInitialized();
+      return runSharePointAccessDiagnostic(connectedTenant.tenantId, connectedTenant.username, adminHost);
+    };
+    return () => { delete diagnosticWindow.runSharePointAccessDiagnostic; };
+  }, [connectedTenant]);
+
+  // Dedicated privileged SharePoint diagnostic (2026-12-15): console only, no button, default off. The browser never
+  // receives the AllSites.FullControl token; Stage B reads need a separate server-only switch.
+  useEffect(() => {
+    type AdminDiagnosticWindow = Window & { runSharePointAdminDiagnostic?: (adminHost: string) => Promise<unknown> };
+    const adminWindow = window as AdminDiagnosticWindow;
+    if (!localSharePointAdminDiagnosticEnabled() || !connectedTenant) return;
+    adminWindow.runSharePointAdminDiagnostic = async (adminHost: string) => {
+      await ensureMsalInitialized();
+      return runSharePointAdminDiagnostic(connectedTenant.tenantId, connectedTenant.username, adminHost);
+    };
+    return () => { delete adminWindow.runSharePointAdminDiagnostic; };
+  }, [connectedTenant]);
+
+  // Temporary Stage A popup feasibility diagnostic (2026-12-15): console only, no button, separately enabled, default
+  // off, never used by Generate. Called directly (MSAL readiness is awaited inside, after the window has opened), so
+  // the window opens within the console command's user activation.
+  useEffect(() => {
+    type PopupDiagnosticWindow = Window & { runSharePointAdminPopupDiagnostic?: (adminHost: string) => Promise<unknown> };
+    const popupDiagnosticWindow = window as PopupDiagnosticWindow;
+    if (!localSharePointAdminPopupDiagnosticEnabled() || !connectedTenant) return;
+    popupDiagnosticWindow.runSharePointAdminPopupDiagnostic = (adminHost: string) => runSharePointAdminPopupDiagnostic(
+      connectedTenant.tenantId, connectedTenant.username, adminHost, ensureMsalInitialized);
+    return () => { delete popupDiagnosticWindow.runSharePointAdminPopupDiagnostic; };
+  }, [connectedTenant]);
+
+  // Stage B administrative feasibility diagnostic (2026-12-15): console only, no button, default off, never used by
+  // Generate. The server enforces its own switches and allows one attempt per server start.
+  useEffect(() => {
+    type PopupReadsWindow = Window & { runSharePointAdminPopupReads?: (adminHost: string) => Promise<unknown> };
+    const popupReadsWindow = window as PopupReadsWindow;
+    if (!localSharePointAdminPopupReadsEnabled() || !connectedTenant) return;
+    popupReadsWindow.runSharePointAdminPopupReads = (adminHost: string) => runSharePointAdminPopupReads(
+      connectedTenant.tenantId, connectedTenant.username, adminHost, ensureMsalInitialized);
+    return () => { delete popupReadsWindow.runSharePointAdminPopupReads; };
+  }, [connectedTenant]);
+
+  // SharePoint On-Behalf-Of diagnostic (2026-12-16): console only, no button, default off, never used by Generate.
+  // The server enforces its own switches; the privileged SharePoint token never reaches the browser.
+  useEffect(() => {
+    type OboWindow = Window & { runSharePointOboTokenCheck?: (adminHost: string) => Promise<unknown>;
+      runSharePointOboReads?: (adminHost: string) => Promise<unknown>;
+      runSharePointSiteListValidation?: (adminHost: string) => Promise<unknown> };
+    const oboWindow = window as OboWindow;
+    if (!localSharePointOboDiagnosticEnabled() || !connectedTenant) return;
+    oboWindow.runSharePointOboTokenCheck = async (adminHost: string) => {
+      await ensureMsalInitialized();
+      return runSharePointOboDiagnostic(connectedTenant.tenantId, connectedTenant.username, adminHost, "token-check");
+    };
+    if (localSharePointOboReadsEnabled()) {
+      oboWindow.runSharePointOboReads = async (adminHost: string) => {
+        await ensureMsalInitialized();
+        return runSharePointOboDiagnostic(connectedTenant.tenantId, connectedTenant.username, adminHost, "admin-reads");
+      };
+    }
+    // The one-shot hidden site list validation (2026-12-16): console only, its own switches, never used by Generate.
+    if (localSharePointSiteListValidationEnabled()) {
+      oboWindow.runSharePointSiteListValidation = async (adminHost: string) => {
+        await ensureMsalInitialized();
+        return runSharePointOboDiagnostic(connectedTenant.tenantId, connectedTenant.username, adminHost,
+          "site-list-validation");
+      };
+    }
+    return () => { delete oboWindow.runSharePointOboTokenCheck; delete oboWindow.runSharePointOboReads;
+      delete oboWindow.runSharePointSiteListValidation; };
+  }, [connectedTenant]);
+
   // ─── Connect to Client Tenant (MSAL popup, /organizations authority) ───────
   const connectToClientTenant = async () => {
     // Hard guard against concurrent interactions
@@ -214,6 +401,7 @@ export default function FinalConfigPage() {
     connectingRef.current = true;
 
     setError(null);
+    setStageCConnectionWarning(null);
     setConnecting(true);
     try {
       await ensureMsalInitialized();
@@ -224,6 +412,9 @@ export default function FinalConfigPage() {
       const loginAuthority = tenant ? `https://login.microsoftonline.com/${tenant}` : undefined;
       const authorityOpt = loginAuthority ? { authority: loginAuthority } : {};
 
+      const challenge = stageCEnabled() ? await beginStageCConnection().catch(() => null) : null;
+      const nonceOpt = challenge ? { nonce: challenge.nonce } : {};
+
       // Helper that runs the popup; retries once if MSAL reports a stuck interaction.
       const doLoginPopup = async () => {
         try {
@@ -231,9 +422,11 @@ export default function FinalConfigPage() {
             scopes: ARM_SCOPES,
             prompt: "select_account",
             ...authorityOpt,
+            ...nonceOpt,
           });
-        } catch (e: any) {
-          const m = String(e?.errorCode || e?.message || e);
+        } catch (cause) {
+          const e = cause as { errorCode?: string; message?: string } | null;
+          const m = String(e?.errorCode || e?.message || cause);
           if (m.includes("interaction_in_progress")) {
             // Clear the stuck state and try one more time.
             await msalInstance.clearCache();
@@ -242,9 +435,10 @@ export default function FinalConfigPage() {
               scopes: ARM_SCOPES,
               prompt: "select_account",
               ...authorityOpt,
+              ...nonceOpt,
             });
           }
-          throw e;
+          throw cause;
         }
       };
 
@@ -253,7 +447,7 @@ export default function FinalConfigPage() {
       if (!loginResult.account) {
         throw new Error("No account returned from login.");
       }
-      msalInstance.setActiveAccount(loginResult.account);
+      if (!stageCEnabled()) msalInstance.setActiveAccount(loginResult.account);
 
       // Acquire the ARM token silently for the chosen account/tenant
       const tokenResult = await msalInstance.acquireTokenSilent({
@@ -262,6 +456,18 @@ export default function FinalConfigPage() {
         ...authorityOpt,
       });
 
+      if (stageCEnabled()) {
+        // The tenant the user really signed in to. The server checks it against Microsoft's signature and its own list.
+        const signedIn = loginResult.tenantId.toLowerCase();
+        const verified = challenge && tokenResult.tenantId.toLowerCase() === signedIn
+          && tokenResult.account?.homeAccountId === loginResult.account.homeAccountId
+          && await finishStageCConnection(loginResult.account, signedIn, loginResult.idToken).catch(() => false);
+        if (!verified) {
+          setStageCConnectionWarning("Microsoft 365 could not verify this connection. The client tenant may not be enabled here, or its administrator has not approved this application yet. Azure Resources is not affected.");
+        }
+        stageCAccount.current = accountKey(loginResult.account);
+        msalInstance.setActiveAccount(loginResult.account);
+      }
       setArmToken(tokenResult.accessToken);
       setAuthority(loginAuthority);
       setConnectedTenant({
@@ -275,8 +481,10 @@ export default function FinalConfigPage() {
       setTreeData([]);
       setCheckedKeys([]);
       setExpandedKeys([]);
-    } catch (err: any) {
-      const msg = String(err?.errorCode || err?.message || err);
+      setCheckedM365Keys([]);
+    } catch (cause) {
+      const err = cause as { errorCode?: string; message?: string } | null;
+      const msg = String(err?.errorCode || err?.message || cause);
       if (
         msg.includes("AADSTS65001") || // consent required
         msg.includes("AADSTS90094") || // admin consent required
@@ -305,6 +513,13 @@ export default function FinalConfigPage() {
 
   // ─── Disconnect (clear the client-tenant session) ──────────────────────────
   const disconnectClientTenant = async () => {
+    entraExport.current?.abort();
+    let revoked = true;
+    if (stageCEnabled()) {
+      stageCAccount.current = null;
+      msalInstance.setActiveAccount(null);
+      revoked = await revokeStageCConnection().catch(() => false);
+    }
     try {
       await msalInstance.clearCache();
     } catch {
@@ -316,11 +531,35 @@ export default function FinalConfigPage() {
     setTreeData([]);
     setCheckedKeys([]);
     setExpandedKeys([]);
+    setCheckedM365Keys([]);
     subsFetchedRef.current = false;
-    setError(null);
+    setStageCConnectionWarning(null);
+    setError(revoked ? null : "The server could not confirm the disconnect. Sign out of Document Generator.");
   };
 
-  // Ask before disconnecting, since it clears the tree and all selections
+  useEffect(() => {
+    if (!msalReady || !stageCEnabled()) return;
+    const callback = msalInstance.addEventCallback(event => {
+      if (event.eventType !== EventType.ACTIVE_ACCOUNT_CHANGED || !stageCAccount.current
+          || stageCAccount.current === accountKey(msalInstance.getActiveAccount())) return;
+      stageCAccount.current = null;
+      entraExport.current?.abort();
+      setArmToken(null);
+      setConnectedTenant(null);
+      setAuthority(undefined);
+      setTreeData([]);
+      setCheckedKeys([]);
+      setExpandedKeys([]);
+      setCheckedM365Keys([]);
+      subsFetchedRef.current = false;
+      setStageCConnectionWarning(null);
+      setError("The selected account or tenant changed. Reconnect your Client Tenant Connection.");
+      void revokeStageCConnection().catch(() => {});
+    });
+    return () => { if (callback) msalInstance.removeEventCallback(callback); };
+  }, [msalReady]);
+
+  // Ask before disconnecting, since it clears the tree and all selections.
   const confirmDisconnect = () => {
     Modal.confirm({
       title: "Disconnect from this tenant?",
@@ -342,8 +581,8 @@ export default function FinalConfigPage() {
     async function fetchSubscriptions() {
       setLoadingInitial(true);
       try {
-        const res = await fetch(`${API_BASE_URL}/api/azure/subscriptions`, {
-          headers: { Authorization: `Bearer ${armToken}` },
+        const res = await fetch(`/api/backend/azure/subscriptions`, {
+          headers: { "X-Azure-Authorization": `Bearer ${armToken}` },
         });
         if (!res.ok) throw new Error(`Failed to fetch subscriptions: ${res.statusText}`);
         const data = await res.json();
@@ -377,8 +616,8 @@ export default function FinalConfigPage() {
     try {
       if (isSubscription) {
         const subId = keyParts[0];
-        const res = await fetch(`${API_BASE_URL}/api/azure/subscriptions/${subId}/resourcegroups`, {
-          headers: { Authorization: `Bearer ${armToken}` },
+        const res = await fetch(`/api/backend/azure/subscriptions/${subId}/resourcegroups`, {
+          headers: { "X-Azure-Authorization": `Bearer ${armToken}` },
         });
         if (!res.ok) throw new Error("Failed to load resource groups");
         const data = await res.json();
@@ -397,8 +636,8 @@ export default function FinalConfigPage() {
         const rgName = keyParts[1];
 
         const res = await fetch(
-          `${API_BASE_URL}/api/azure/subscriptions/${subId}/resourcegroups/${rgName}/resources`,
-          { headers: { Authorization: `Bearer ${armToken}` } }
+          `/api/backend/azure/subscriptions/${subId}/resourcegroups/${encodeURIComponent(rgName)}/resources`,
+          { headers: { "X-Azure-Authorization": `Bearer ${armToken}` } }
         );
         if (!res.ok) throw new Error("Failed to load resources");
         const data = await res.json();
@@ -439,9 +678,36 @@ export default function FinalConfigPage() {
   const checkedLeafCount = checkedKeys.filter((k) => String(k).toLowerCase().startsWith("/subscriptions")).length;
   // Project details are mandatory before generating
   const projectDetailsFilled = projectTitle.trim() !== "" && clientName.trim() !== "";
-  const canGenerate = checkedLeafCount > 0 && projectDetailsFilled;
-  // Only show the form sections when the connected tenant has at least one subscription
+  const activeCheckedCount = activeSource === "azure" ? checkedLeafCount
+    : checkedM365Keys.filter(key => !String(key).startsWith("purview-group:")).length;
+  const exchangeCollectionEnabled = useSyncExternalStore(subscribeCollectionAvailability, localExchangeEnabled, () => false);
+  const defenderCollectionEnabled = useSyncExternalStore(subscribeCollectionAvailability, localDefenderEnabled, () => false);
+  const purviewCollectionEnabled = useSyncExternalStore(subscribeCollectionAvailability, localPurviewCollectionEnabled, () => false);
+  const intunePilotVisible = useSyncExternalStore(subscribeCollectionAvailability,
+    () => process.env.NODE_ENV === "development" && process.env.NEXT_PUBLIC_INTUNE_READ_PILOT === "1"
+      && window.location.origin === "http://localhost:3000", () => false);
+  const alertPolicyDiagnosticVisible = useSyncExternalStore(subscribeCollectionAvailability,
+    localAlertPolicyDiagnosticEnabled, () => false);
+  const groupPropertyDiagnosticVisible = useSyncExternalStore(subscribeCollectionAvailability,
+    localGroupPropertyDiagnosticEnabled, () => false);
+  const purviewPropertyDiagnosticVisible = useSyncExternalStore(subscribeCollectionAvailability,
+    localPurviewPropertyDiagnosticEnabled, () => false);
+  const alertPolicyCollectionEnabled = useSyncExternalStore(subscribeCollectionAvailability,
+    localAlertPolicyCollectionEnabled, () => false);
+  const collectionRestriction = activeSource !== "m365" ? null
+    : checkedM365Keys.some(isExchangeCategory) && !exchangeCollectionEnabled
+      ? "Exchange Online collection requires the approved local Windows development runtime."
+    : checkedM365Keys.includes(ALERT_POLICIES_CATEGORY) && !alertPolicyCollectionEnabled
+      ? "Alert Policies collection requires the approved local Windows development runtime and collection setting."
+    : checkedM365Keys.some(isDefenderCategory) && !defenderCollectionEnabled
+      ? "Microsoft Defender collection requires the approved local Windows development runtime and collection setting."
+    : checkedM365Keys.some(isPurviewCategory) && !purviewCollectionEnabled
+      ? "Microsoft Purview collection requires the approved local Windows development runtime and collection setting."
+    : null;
+  const canGenerate = activeCheckedCount > 0 && projectDetailsFilled && !collectionRestriction;
+  // Show the form sections when the connected tenant has subscriptions for the active source
   const hasSubscriptions = treeData.length > 0;
+  const hasActiveSubscriptions = activeSource === "m365" || treeData.length > 0;
 
   // ─── Recursive Check/Uncheck handler for Subscriptions, RGs & Resources ───
   const handleCheck = async (keys: any, e: any) => {
@@ -519,8 +785,8 @@ export default function FinalConfigPage() {
           if (currentSubNode && currentSubNode.children && currentSubNode.children.length > 0) {
             rgNodes = currentSubNode.children;
           } else {
-            const res = await fetch(`${API_BASE_URL}/api/azure/subscriptions/${subId}/resourcegroups`, {
-              headers: { Authorization: `Bearer ${armToken}` },
+            const res = await fetch(`/api/backend/azure/subscriptions/${subId}/resourcegroups`, {
+              headers: { "X-Azure-Authorization": `Bearer ${armToken}` },
             });
             if (res.ok) {
               const data = await res.json();
@@ -548,8 +814,8 @@ export default function FinalConfigPage() {
               const [sId, rgName] = String(rgNode.key).split("|");
               try {
                 const res = await fetch(
-                  `${API_BASE_URL}/api/azure/subscriptions/${sId}/resourcegroups/${rgName}/resources`,
-                  { headers: { Authorization: `Bearer ${armToken}` } }
+                  `/api/backend/azure/subscriptions/${sId}/resourcegroups/${encodeURIComponent(rgName)}/resources`,
+                  { headers: { "X-Azure-Authorization": `Bearer ${armToken}` } }
                 );
                 if (res.ok) {
                   const data = await res.json();
@@ -597,8 +863,8 @@ export default function FinalConfigPage() {
             currentRgNode.children.forEach((c) => resourceKeys.push(c.key));
           } else {
             const res = await fetch(
-              `${API_BASE_URL}/api/azure/subscriptions/${subId}/resourcegroups/${rgName}/resources`,
-              { headers: { Authorization: `Bearer ${armToken}` } }
+              `/api/backend/azure/subscriptions/${subId}/resourcegroups/${encodeURIComponent(rgName)}/resources`,
+              { headers: { "X-Azure-Authorization": `Bearer ${armToken}` } }
             );
             if (res.ok) {
               const data = await res.json();
@@ -638,24 +904,30 @@ export default function FinalConfigPage() {
   const isAuthDisabled = process.env.NEXT_PUBLIC_DISABLE_AUTH === "true";
   const appLoggedIn = isAuthDisabled || (status === "authenticated" && !!session);
 
+  if (activeSource === "m365" && m365Collecting) {
+    return <ProcessingView generatorType="final-config" pendingCollection pendingSelection={checkedM365Keys}
+      pendingError={error ?? undefined}
+      onPendingBack={() => { setM365Collecting(false); setError(null); }} />;
+  }
+
   return (
     <div className="container-fluid bg-light d-flex flex-column flex-grow-1 align-items-center py-4 pb-5">
       {/* ── Title Section ── */}
       <div className="text-center mt-4 mb-4">
         <h2 className="fw-bold mb-2">Generate Final Configuration Document</h2>
         <p className="text-muted mb-0">
-          Connect to a client tenant, then select Azure resources to generate the final configuration document.
+          Connect to a client tenant, then select resources to generate the final configuration document.
         </p>
       </div>
 
-      {error && (
+      {(error || (activeSource === "m365" && stageCConnectionWarning)) && (
         <Alert
           title="Notice"
-          description={error}
-          type="error"
+          description={error || stageCConnectionWarning}
+          type={error ? "error" : "warning"}
           showIcon
           closable
-          onClose={() => setError(null)}
+          onClose={() => { if (error) setError(null); else setStageCConnectionWarning(null); }}
           className="mb-4 w-100"
           style={{ maxWidth: "720px" }}
         />
@@ -741,8 +1013,38 @@ export default function FinalConfigPage() {
         </div>
       </div>
 
-      {/* ── Azure Resource Tree Section (only after connected) ── */}
+      {/* ── Source Selector Pill UI (only after connected) ── */}
       {connectedTenant && (
+        <div className="w-100 d-flex justify-content-center mb-4" style={{ maxWidth: "720px" }}>
+          <Segmented
+            size="large"
+            value={activeSource}
+            onChange={(val) => handleSourceChange(val as "azure" | "m365")}
+            options={[
+              {
+                label: <span className="fw-medium px-3">Azure Resources</span>,
+                value: "azure",
+                icon: <CloudServerOutlined style={{ color: activeSource === "azure" ? "#1677ff" : undefined }} />,
+              },
+              {
+                label: <span className="fw-medium px-3">Microsoft 365</span>,
+                value: "m365",
+                icon: <WindowsOutlined style={{ color: activeSource === "m365" ? "#0078d4" : undefined }} />,
+              },
+            ]}
+            style={{
+              padding: "4px",
+              borderRadius: "24px",
+              background: "#fff",
+              boxShadow: "0 1px 3px rgba(0,0,0,0.08)",
+              border: "1px solid #e8e8e8",
+            }}
+          />
+        </div>
+      )}
+
+      {/* ── Azure Resource Tree Section (only after connected & activeSource === 'azure') ── */}
+      {connectedTenant && activeSource === "azure" && (
         <div className="w-100" style={{ maxWidth: "720px" }}>
           <div className="bg-white border rounded shadow-sm" style={{ overflow: "hidden" }}>
             {/* Tree Header Bar */}
@@ -860,8 +1162,39 @@ export default function FinalConfigPage() {
         </div>
       )}
 
+      {connectedTenant && activeSource === "m365" && (
+        <EntraExplorer key={`${connectedTenant.tenantId}:${connectedTenant.username}`} tenant={connectedTenant.tenantId}
+          selected={checkedM365Keys} onSelect={setCheckedM365Keys} />
+      )}
+      {connectedTenant && activeSource === "m365" && appLoggedIn && intunePilotVisible &&
+        <IntuneDiagnosticPanel key={`${connectedTenant.tenantId}:${connectedTenant.username}`}
+          runDiagnostic={() => {
+            const pilot = (window as Window & { runIntuneReadPilot?: () => Promise<unknown> }).runIntuneReadPilot;
+            return pilot ? pilot() : Promise.resolve({ detail: "The local Intune diagnostic is unavailable." });
+          }} />}
+      {connectedTenant && activeSource === "m365" && appLoggedIn && alertPolicyDiagnosticVisible &&
+        <IntuneDiagnosticPanel key={`alert:${connectedTenant.tenantId}:${connectedTenant.username}`}
+          title="Alert Policies Diagnostic" summarize={alertPolicySummary}
+          description="Runs the sanitized Get-ProtectionAlert metadata read only when clicked. It does not affect Generate."
+          runDiagnostic={() => runAlertPolicyDiagnostic(connectedTenant.tenantId)
+            .catch(error => ({ detail: error instanceof Error ? error.message : "The Alert Policies diagnostic failed." }))} />}
+      {connectedTenant && activeSource === "m365" && appLoggedIn && groupPropertyDiagnosticVisible &&
+        <IntuneDiagnosticPanel key={`groups:${connectedTenant.tenantId}:${connectedTenant.username}`}
+          title="Groups Property Diagnostic" summarize={groupPropertySummary}
+          description="Runs a sanitized read of group property shapes (at most 200 groups per Exchange command and 25 Graph groups) only when clicked. It returns counts and type names only and does not affect Generate."
+          runDiagnostic={() => runGroupPropertyDiagnostic(connectedTenant.tenantId)
+            .catch(error => ({ detail: error instanceof Error ? error.message : "The Groups property diagnostic failed." }))} />}
+      {connectedTenant && activeSource === "m365" && appLoggedIn && purviewPropertyDiagnosticVisible &&
+        <IntuneDiagnosticPanel key={`purview:${connectedTenant.tenantId}:${connectedTenant.username}`}
+          title="Purview Property Diagnostic" summarize={purviewPropertySummary}
+          description="Runs the sanitized, read-only Purview property read (four Get- commands, at most 2,000 records each) only when clicked. It returns counts, type names and Microsoft schema tokens only and does not affect Generate."
+          runDiagnostic={() => runPurviewPropertyDiagnostic(connectedTenant.tenantId)} />}
+      {connectedTenant && collectionRestriction && <Alert type="warning" showIcon className="mt-3"
+        title="Collection is not available for this selection" description={collectionRestriction}
+        style={{ maxWidth: 720 }} />}
+
       {/* ── Project Details Section (only after connected, with subscriptions) ── */}
-      {connectedTenant && hasSubscriptions && (
+      {connectedTenant && hasActiveSubscriptions && (
         <div className="bg-white border rounded p-4 mt-4 shadow-sm w-100" style={{ maxWidth: "720px" }}>
           <div className="d-flex align-items-center mb-3">
             <div
@@ -872,7 +1205,6 @@ export default function FinalConfigPage() {
             </div>
             <div>
               <h6 className="fw-semibold mb-1">Project Details</h6>
-              {/* <p className="text-muted small mb-0">Optional &bull; Used in the generated document title page and headers</p> */}
               <p className="text-muted small mb-0">Required &bull; Used in the generated document title page and headers</p>
             </div>
           </div>
@@ -887,7 +1219,7 @@ export default function FinalConfigPage() {
                 placeholder="e.g. Cloud Migration Phase 2"
                 value={projectTitle}
                 onChange={(e) => setProjectTitle(e.target.value)}
-                status={checkedLeafCount > 0 && !projectTitle.trim() ? "error" : undefined}
+                status={activeCheckedCount > 0 && !projectTitle.trim() ? "error" : undefined}
                 prefix={<FileTextOutlined className="text-muted" style={{ marginRight: 4 }} />}
               />
             </div>
@@ -900,7 +1232,7 @@ export default function FinalConfigPage() {
                 placeholder="e.g. Contoso Ltd"
                 value={clientName}
                 onChange={(e) => setClientName(e.target.value)}
-                status={checkedLeafCount > 0 && !clientName.trim() ? "error" : undefined}
+                status={activeCheckedCount > 0 && !clientName.trim() ? "error" : undefined}
                 prefix={<BankOutlined className="text-muted" style={{ marginRight: 4 }} />}
               />
             </div>
@@ -913,7 +1245,7 @@ export default function FinalConfigPage() {
       )}
 
       {/* ── Upload Client Logo Section (only after connected, with subscriptions) ── */}
-      {connectedTenant && hasSubscriptions && (
+      {connectedTenant && hasActiveSubscriptions && (
         <div className="bg-white border rounded p-4 mt-4 shadow-sm w-100" style={{ maxWidth: "720px" }}>
           <div className="d-flex align-items-center justify-content-between">
             <div className="d-flex align-items-center">
@@ -966,24 +1298,8 @@ export default function FinalConfigPage() {
       )}
 
       {/* ── Generate Button (only after connected, with subscriptions) ── */}
-      {connectedTenant && hasSubscriptions && (
+      {connectedTenant && hasActiveSubscriptions && (
         <div className="w-100 mt-4 d-flex justify-content-center" style={{ maxWidth: "720px" }}>
-          {/* <Button
-            type="primary"
-            size="large"
-            disabled={checkedLeafCount === 0}
-            style={{
-              minWidth: "240px",
-              height: "48px",
-              borderRadius: "8px",
-              fontWeight: 600,
-              fontSize: "15px",
-            }}
-          >
-            {checkedLeafCount > 0
-              ? `Generate Configuration (${checkedLeafCount} resource${checkedLeafCount > 1 ? "s" : ""})`
-              : "Select resources to generate"}
-          </Button> */}
           <Button
             type="primary"
             size="large"
@@ -998,11 +1314,14 @@ export default function FinalConfigPage() {
               fontSize: "15px",
             }}
           >
-            {checkedLeafCount === 0
-              ? "Select resources to generate"
+            {activeSource === "m365" && isGenerating
+              ? checkedM365Keys.some(isExchangeCategory) ? "Collecting Microsoft 365 configurations..."
+                : "Collecting Microsoft Entra ID configurations..."
+              : activeCheckedCount === 0
+              ? (activeSource === "azure" ? "Select resources to generate" : "Select configurations to generate")
               : !projectDetailsFilled
                 ? "Fill in project details to generate"
-                : `Generate Configuration (${checkedLeafCount} resource${checkedLeafCount > 1 ? "s" : ""})`}
+                : `Generate Configuration (${activeCheckedCount} ${activeSource === "azure" ? "resource" : "selection"}${activeCheckedCount > 1 ? "s" : ""})`}
           </Button>
         </div>
       )}

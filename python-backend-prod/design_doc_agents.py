@@ -34,7 +34,12 @@ from config import (
     ORCHESTRATOR_DEPLOYMENT, WRITER_DEPLOYMENT, AGENT_ASSISTANT_ID,
     SCRIPT_DIR, UPLOAD_DIR
 )
-from task_manager import update_task, get_task, upload_task_to_blob
+from task_manager import update_task, get_task, upload_task_to_blob, record_model_usage, record_service_usage
+from chat_request import (
+    ORCHESTRATOR_EFFORT_SETTING, VISION_EFFORT_SETTING, WRITER_EFFORT_SETTING, chat_body, chat_result, error_summary,
+    exception_summary, log_result, reasoning_effort, response_effort, response_model, responses_result, vision_usage_key,
+    web_search_calls,
+)
 from doc_styles import (
     convert_pptx_to_pdf,
     _pandoc_md_to_raw_docx,
@@ -43,7 +48,9 @@ from doc_styles import (
     _fix_typography_and_captions,
     _fix_images,
     _strip_heading_numbers,
-    _update_toc_with_libreoffice
+    populate_toc,
+    sanitize_diagnostic,
+    normalise_markdown_for_pandoc
 )
 
 
@@ -79,6 +86,12 @@ def process_initial_upload(task_id: str, file_path: str, logo_path: Optional[str
             "preview_data": preview_data
         })
     except Exception as e:
+        # The failure record below is unchanged. This log line is the only addition: where it failed and a sanitized
+        # reason (no file names, paths, secrets or document content).
+        frames = traceback.extract_tb(e.__traceback__)
+        where = f"{os.path.basename(frames[-1].filename)}:{frames[-1].lineno} {frames[-1].name}" if frames else "unknown"
+        print(f"[process_initial_upload] FAILED task={task_id} {type(e).__name__} at {where}: "
+              f"{sanitize_diagnostic(e, file_path, str(task_dir), src_name)}", flush=True)
         update_task(task_id, {
             "status": "failed",
             "step_name": "Upload Failed",
@@ -369,8 +382,19 @@ def _poll_for_result(operation_url: str, max_retries: int = 60, interval: int = 
 # -----------------------------
 # Vision Image Analysis
 # -----------------------------
+# GPT-4o keeps the limit it has always had. GPT-5.6 (the request format selected by VISION_REASONING_EFFORT) describes dense
+# diagrams at greater length: in a real document 5 descriptions averaged 591 tokens and one reached 800.
+VISION_MAX_TOKENS = 800
+VISION_MAX_TOKENS_GPT56 = 1600
 def analyze_images_with_vision(task_id: str, slides_data: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     if not AZURE_OPENAI_ENDPOINT or not AZURE_OPENAI_KEY:
+        return slides_data
+
+    try:
+        effort = reasoning_effort(VISION_EFFORT_SETTING)
+    except Exception as e:
+        # An invalid setting sends nothing: the images stay without descriptions, as when every request fails.
+        print(f"[analyze_images_with_vision] {e}")
         return slides_data
 
     base_endpoint = AZURE_OPENAI_ENDPOINT.split("/openai")[0].rstrip("/")
@@ -399,9 +423,9 @@ def analyze_images_with_vision(task_id: str, slides_data: List[Dict[str, Any]]) 
 
             mime_type = img.get("content_type", "image/png")
 
-            payload = {
-                "model": AZURE_OPENAI_DEPLOYMENT_NAME,
-                "messages": [
+            payload = chat_body(
+                AZURE_OPENAI_DEPLOYMENT_NAME,
+                [
                     {
                         "role": "user",
                         "content": [
@@ -410,16 +434,21 @@ def analyze_images_with_vision(task_id: str, slides_data: List[Dict[str, Any]]) 
                         ]
                     }
                 ],
-                "max_tokens": 800,
-                "temperature": 0.0
-            }
+                max_tokens=VISION_MAX_TOKENS if effort is None else VISION_MAX_TOKENS_GPT56, temperature=0.0, effort=effort,
+            )
 
             try:
                 response = requests.post(url, headers=headers, json=payload, timeout=120)
                 if response.status_code == 200:
                     data = response.json()
-                    description = data["choices"][0]["message"]["content"].strip()
-                    img["ai_description"] = description
+                    # A description that reached the token limit is kept: it is context for the writer, not document text,
+                    # and discarding it would drop the whole image. (Passing no effort keeps the partial text, as always.)
+                    result = chat_result(data, None)
+                    log_result("vision", AZURE_OPENAI_DEPLOYMENT_NAME, effort, result)
+                    if result.text is not None:
+                        img["ai_description"] = result.text.strip()
+                    else:
+                        print(f"[analyze_images_with_vision] No usable description (finish_reason={result.finish_reason})")
                     
                     # Accumulate token usage
                     usage = data.get("usage", {})
@@ -428,6 +457,9 @@ def analyze_images_with_vision(task_id: str, slides_data: List[Dict[str, Any]]) 
                         task["cost_metrics"]["vision_tokens_prompt"] += usage.get("prompt_tokens", 0)
                         task["cost_metrics"]["vision_tokens_completion"] += usage.get("completion_tokens", 0)
                         update_task(task_id, {"cost_metrics": task["cost_metrics"]})
+                    record_model_usage(task_id, vision_usage_key(AZURE_OPENAI_DEPLOYMENT_NAME), result)
+                else:
+                    print(f"[analyze_images_with_vision] Vision request failed: {error_summary(response)}")
                         
             except Exception as e:
                 print(f"[analyze_images_with_vision] Vision API call failed for {img.get('filename', 'unknown')}: {e}")
@@ -533,23 +565,22 @@ def generate_table_of_contents(task_id: str, extraction_payload: Dict[str, Any])
         "}\n"
     )
     
-    payload = {
-        "model": ORCHESTRATOR_DEPLOYMENT,
-        "response_format": {"type": "json_object"},
-        "messages": [
-            {"role": "system", "content": orchestrator_prompt},
-            {"role": "user", "content": json.dumps(extraction_payload, default=str)}
-        ],
-        "temperature": 0.2,
-        "max_tokens": 16384
-    }
-
     try:
+        effort = reasoning_effort(ORCHESTRATOR_EFFORT_SETTING)
+        payload = chat_body(
+            ORCHESTRATOR_DEPLOYMENT,
+            [
+                {"role": "system", "content": orchestrator_prompt},
+                {"role": "user", "content": json.dumps(extraction_payload, default=str)}
+            ],
+            max_tokens=16384, temperature=0.2, effort=effort, response_format={"type": "json_object"},
+        )
         response = requests.post(url, headers=headers, json=payload, timeout=180)
         if response.status_code == 200:
             data = response.json()
-            content = data["choices"][0]["message"]["content"]
-            
+            result = chat_result(data, effort)
+            log_result("outline", ORCHESTRATOR_DEPLOYMENT, effort, result)
+
             # Accumulate token usage
             usage = data.get("usage", {})
             task = get_task(task_id)
@@ -557,8 +588,13 @@ def generate_table_of_contents(task_id: str, extraction_payload: Dict[str, Any])
                 task["cost_metrics"]["llm_tokens_prompt"] += usage.get("prompt_tokens", 0)
                 task["cost_metrics"]["llm_tokens_completion"] += usage.get("completion_tokens", 0)
                 update_task(task_id, {"cost_metrics": task["cost_metrics"]})
-                
-            return json.loads(content)
+            record_model_usage(task_id, ORCHESTRATOR_DEPLOYMENT, result)
+
+            if not result.text:
+                print(f"[generate_table_of_contents] No usable outline (finish_reason={result.finish_reason})")
+                return None
+            return json.loads(result.text)
+        print(f"[generate_table_of_contents] Outline request failed: {error_summary(response)}")
         return None
     except Exception as e:
         print(f"[generate_table_of_contents] Failed to parse TOC response: {e}")
@@ -713,6 +749,11 @@ def write_document_sections(task_id: str, toc: Dict[str, Any], extraction_payloa
             print(f"Failed to intialize Azure AI Projects Client: {e}")
             use_agent = False
 
+    if use_agent:
+        print(f"[agent] writer: Foundry agent {agent_name} version {agent_version}")
+    else:
+        print(f"[agent] writer: Foundry agent not in use; every section uses the REST writer ({WRITER_DEPLOYMENT})")
+
     # Track which images have already been offered to earlier sections
     # This prevents the same image from being offered to multiple sections
     globally_offered_images = set()
@@ -809,25 +850,41 @@ def write_document_sections(task_id: str, toc: Dict[str, Any], extraction_payloa
                         update_task(task_id, {"cost_metrics": task["cost_metrics"]})
                 except Exception as e:
                     print(f"[write_document_sections] Agent usage token extraction failed for '{sec_title}': {e}")
+
+                # Attribute the agent's usage to the model the provider reports for it (Terra when version 2 answers),
+                # so it is priced with that model's rates and not with the app-settings rates.
+                try:
+                    agent_usage = responses_result(response)
+                    agent_model = response_model(response) or "unknown-agent-model"
+                    log_result(f"writer '{sec_title}' via Foundry agent {agent_name}:{agent_version}", agent_model,
+                               response_effort(response), agent_usage)
+                    record_model_usage(task_id, agent_model, agent_usage)
+                    record_service_usage(task_id, web_searches=web_search_calls(response))
+                except Exception as e:
+                    print(f"[write_document_sections] Agent usage attribution failed for '{sec_title}': {exception_summary(e)}")
             except Exception as e:
-                print(f"[write_document_sections] Agent section drafting failed for '{sec_title}': {e}")
+                print(f"[write_document_sections] Agent section drafting failed for '{sec_title}': {exception_summary(e)}")
 
         if not use_agent or not drafted_text:
-            payload = {
-                "model": WRITER_DEPLOYMENT,
-                "messages": [
-                    {"role": "system", "content": writer_system_prompt},
-                    {"role": "user", "content": user_prompt}
-                ],
-                "temperature": 0.4,
-                "max_tokens": 16384
-            }
+            if use_agent:
+                print(f"[agent] writer '{sec_title}': the Foundry agent gave no usable text; using the REST writer ({WRITER_DEPLOYMENT})")
             try:
+                effort = reasoning_effort(WRITER_EFFORT_SETTING)
+                payload = chat_body(
+                    WRITER_DEPLOYMENT,
+                    [
+                        {"role": "system", "content": writer_system_prompt},
+                        {"role": "user", "content": user_prompt}
+                    ],
+                    max_tokens=16384, temperature=0.4, effort=effort,
+                )
                 response = requests.post(url, headers=headers, json=payload, timeout=240)
                 if response.status_code == 200:
                     data = response.json()
-                    drafted_text = data["choices"][0]["message"]["content"].strip()
-                    
+                    result = chat_result(data, effort)
+                    log_result(f"writer '{sec_title}'", WRITER_DEPLOYMENT, effort, result)
+                    drafted_text = result.text.strip() if result.text else None
+
                     # Accumulate token usage (fallback API)
                     usage = data.get("usage", {})
                     task = get_task(task_id)
@@ -835,6 +892,9 @@ def write_document_sections(task_id: str, toc: Dict[str, Any], extraction_payloa
                         task["cost_metrics"]["llm_tokens_prompt"] += usage.get("prompt_tokens", 0)
                         task["cost_metrics"]["llm_tokens_completion"] += usage.get("completion_tokens", 0)
                         update_task(task_id, {"cost_metrics": task["cost_metrics"]})
+                    record_model_usage(task_id, WRITER_DEPLOYMENT, result)
+                else:
+                    print(f"[write_document_sections] Fallback LLM request failed for '{sec_title}': {error_summary(response)}")
             except Exception as e:
                 print(f"[write_document_sections] Fallback LLM call failed for '{sec_title}': {e}")
 
@@ -932,22 +992,23 @@ def generate_appendix_from_markdown(task_id: str, document_markdown: str,
         Now generate the Appendix section following the rules in the system prompt.
     """
 
-    payload = {
-        "model": WRITER_DEPLOYMENT,
-        "messages": [
-            {"role": "system", "content": appendix_system_prompt},
-            {"role": "user", "content": user_prompt}
-        ],
-        "temperature": 0.3,
-        "max_tokens": 4096
-    }
-
     try:
+        effort = reasoning_effort(WRITER_EFFORT_SETTING)
+        payload = chat_body(
+            WRITER_DEPLOYMENT,
+            [
+                {"role": "system", "content": appendix_system_prompt},
+                {"role": "user", "content": user_prompt}
+            ],
+            max_tokens=4096, temperature=0.3, effort=effort,
+        )
         response = requests.post(url, headers=headers, json=payload, timeout=180)
         if response.status_code == 200:
             data = response.json()
-            appendix_text = data["choices"][0]["message"]["content"].strip()
-            
+            result = chat_result(data, effort)
+            log_result("appendix", WRITER_DEPLOYMENT, effort, result)
+            appendix_text = (result.text or "").strip()
+
             # Strip code fences if present
             if appendix_text.startswith("```"):
                 appendix_text = appendix_text.split("\n", 1)[-1]
@@ -961,11 +1022,15 @@ def generate_appendix_from_markdown(task_id: str, document_markdown: str,
                 task["cost_metrics"]["llm_tokens_prompt"] += usage.get("prompt_tokens", 0)
                 task["cost_metrics"]["llm_tokens_completion"] += usage.get("completion_tokens", 0)
                 update_task(task_id, {"cost_metrics": task["cost_metrics"]})
-            
+            record_model_usage(task_id, WRITER_DEPLOYMENT, result)
+
+            if not appendix_text.strip():
+                print(f"[Appendix Agent] No usable Appendix text (finish_reason={result.finish_reason})")
+                return ""
             print(f"[Appendix Agent] Successfully generated Appendix ({len(appendix_text)} chars)")
             return appendix_text.strip()
         else:
-            print(f"[Appendix Agent] Failed with HTTP status {response.status_code}")
+            print(f"[Appendix Agent] Failed: {error_summary(response)}")
             return ""
     except Exception as e:
         print(f"[Appendix Agent] Error: {e}")
@@ -1337,7 +1402,7 @@ def convert_md_to_docx(md_path, docx_path, document_title, project_title, client
     2. python-docx post-processes: title page, headers, footers, front matter, TOC, sign-off
     3. Enterprise table fixes (explicit XML borders, fixed layout, header banding)
     4. Typography enforcement (fonts, captions, page breaks)
-    5. LibreOffice headless updates TOC fields
+    5. TOC entries, links and page numbers are cached (LibreOffice lays out a temporary copy)
     """
     try:
         from docx import Document
@@ -1371,12 +1436,12 @@ def convert_md_to_docx(md_path, docx_path, document_title, project_title, client
         # Save intermediate DOCX
         doc.save(str(docx_path))
 
-        # Phase 4: Update TOC fields via LibreOffice
+        # Phase 4: Fill the TOC with linked entries and page numbers. LibreOffice lays out a temporary copy only; the saved
+        # DOCX is left as it is if that fails, and Word can still update the table itself.
         try:
-            _update_toc_with_libreoffice(str(docx_path))
-            print("[convert_md_to_docx] TOC updated via LibreOffice roundtrip.")
+            populate_toc(str(docx_path))
         except Exception as e:
-            print(f"[convert_md_to_docx] TOC roundtrip failed/skipped: {e}")
+            print(f"[convert_md_to_docx] TOC population skipped: {type(e).__name__}")
 
     except Exception as e:
         print(f"[convert_md_to_docx] Warning: {e}")
@@ -1426,9 +1491,10 @@ def background_processing(task_id: str):
 
         convert_pptx_to_pdf(working_pptx_path, working_pdf_path)
         cu_data = analyze_with_content_understanding(working_pdf_path)
+        record_service_usage(task_id, content_understanding=cu_data)
 
         update_task(task_id, {
-            "step_name": "Analyzing Images with GPT-4o Vision",
+            "step_name": "Analyzing Images with AI Vision",
             "progress": 50
         })
 
@@ -1486,6 +1552,13 @@ def background_processing(task_id: str):
         else:
             print("[background_processing] Appendix generation skipped or failed; continuing without Appendix.")
 
+        # Repair table separator rows and blank lines and keep wildcard asterisks literal before Pandoc reads the Markdown.
+        # A fault here must never stop the document, so fall back to the Markdown exactly as the writer produced it.
+        try:
+            final_doc_md = normalise_markdown_for_pandoc(final_doc_md)
+        except Exception as e:
+            print(f"[background_processing] Markdown normalisation skipped: {type(e).__name__}")
+
         md_file = task_dir / "FINAL_DESIGN_DOCUMENT.md"
         with open(md_file, "w", encoding="utf-8") as f:
             f.write(final_doc_md)
@@ -1507,7 +1580,8 @@ def background_processing(task_id: str):
         final_task = get_task(task_id)
         if final_task and "cost_metrics" in final_task:
             metrics = final_task["cost_metrics"]
-            metrics["content_understanding_pages"] = len(merged.get("slides", []))
+            # No page is billed when Content Understanding is not configured or its analysis failed.
+            metrics["content_understanding_pages"] = len(merged.get("slides", [])) if cu_data else 0
             update_task(task_id, {"cost_metrics": metrics})
 
         # Upload to blob storage

@@ -34,6 +34,9 @@ class ProcessRequest(BaseModel):
 cosmos_client = None
 cosmos_tasks_container = None
 cosmos_settings_container = None
+# The pricing settings document this backend reads. A separate id lets an environment have its own settings inside a shared
+# container; until that document exists the shared one is read. The frontend must have the same value.
+SETTINGS_DOCUMENT_ID = os.getenv("COSMOS_DB_SETTINGS_DOCUMENT_ID", "").strip() or "app-settings"
 try:
     from azure.cosmos import CosmosClient
     cosmos_uri = os.getenv("COSMOS_DB_URI")

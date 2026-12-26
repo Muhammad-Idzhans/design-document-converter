@@ -22,7 +22,7 @@ from doc_styles import (
     _fix_typography_and_captions,
     _fix_images,
     _strip_heading_numbers,
-    _update_toc_with_libreoffice,
+    populate_toc,
 )
 
 DOCUMENT_TYPE_LABEL = "Final Configuration"
@@ -286,12 +286,12 @@ def build_final_config_docx(md_path, docx_path, project_title, client_name, clie
         _strip_heading_numbers(doc)
         doc.save(str(docx_path))
 
-        # 6. Optional TOC pre-fill (non-critical; Word fills it on open anyway)
+        # 6. Fill the TOC with linked entries and page numbers, as the Design Document does (non-critical). LibreOffice
+        #    lays out a temporary copy only; the saved DOCX is left as it is if that fails, and Word still updates the TOC.
         try:
-            _update_toc_with_libreoffice(str(docx_path))
-            print("[final_config_docx] TOC updated via LibreOffice roundtrip.")
+            populate_toc(str(docx_path))
         except Exception as e:
-            print(f"[final_config_docx] TOC roundtrip skipped (non-critical): {e}")
+            print(f"[final_config_docx] TOC population skipped (non-critical): {type(e).__name__}")
 
     except Exception as e:
         print(f"[final_config_docx] Failed to build DOCX: {e}")

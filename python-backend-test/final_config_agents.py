@@ -20,7 +20,8 @@ from config import (
     AGENT_OPENAI_ENDPOINT, AGENT_OPENAI_KEY, FINAL_CONFIG_AGENT_ID,
     UPLOAD_DIR, WRITER_DEPLOYMENT
 )
-from task_manager import update_task, get_task, upload_task_to_blob
+from task_manager import update_task, get_task, upload_task_to_blob, record_model_usage
+from chat_request import WRITER_EFFORT_SETTING, chat_body, chat_result, error_summary, log_result, reasoning_effort
 from final_config_docx import build_final_config_docx
 
 ARM_BASE_URL = "https://management.azure.com"
@@ -873,29 +874,35 @@ def _generate_service_overview(task_id: str, service: str, client: str,
 
     base_endpoint = AGENT_OPENAI_ENDPOINT.split("/openai")[0].rstrip("/")
     try:
+        effort = reasoning_effort(WRITER_EFFORT_SETTING)
         resp = requests.post(
             f"{base_endpoint}/openai/v1/chat/completions",
             headers={"api-key": AGENT_OPENAI_KEY, "Content-Type": "application/json"},
-            json={
-                "model": WRITER_DEPLOYMENT,
-                "messages": [
+            json=chat_body(
+                WRITER_DEPLOYMENT,
+                [
                     {"role": "system", "content": OVERVIEW_SYSTEM_PROMPT},
                     {"role": "user", "content": user_prompt},
                 ],
-                "temperature": 0.2,
-                "max_tokens": 300,
-            },
+                max_tokens=300, temperature=0.2, effort=effort,
+            ),
             timeout=60,
         )
         if resp.status_code != 200:
-            print(f"[overview] {service}: HTTP {resp.status_code}; using fallback")
+            print(f"[overview] {service}: {error_summary(resp)}; using fallback")
             return fallback
 
         data = resp.json()
         usage = data.get("usage", {})
         _add_llm_usage(task_id, usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0))
+        result = chat_result(data, effort)
+        log_result(f"azure overview '{service}'", WRITER_DEPLOYMENT, effort, result)
+        record_model_usage(task_id, WRITER_DEPLOYMENT, result)
 
-        text = data["choices"][0]["message"]["content"]
+        text = result.text
+        if not text:
+            print(f"[overview] {service}: no usable text (finish_reason={result.finish_reason}); using fallback")
+            return fallback
         # Keep plain prose only — drop any heading/list/table lines the model might add
         lines = [l.strip() for l in text.splitlines()
                  if l.strip() and not l.strip().startswith(("#", "|", "-", "*", "```"))]

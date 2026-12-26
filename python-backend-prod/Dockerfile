@@ -13,23 +13,20 @@ ENV HOME=/tmp
 
 WORKDIR /app
 
-# 1. Enable the "contrib" repository (where Microsoft fonts live in Debian)
-# 2. Auto-accept the Microsoft End User License Agreement (EULA) so the build doesn't freeze
-# 3. Install Pandoc, LibreOffice, and the fonts
-RUN sed -i 's/Components: main/Components: main contrib/g' /etc/apt/sources.list.d/debian.sources 2>/dev/null || sed -i 's/main/main contrib/g' /etc/apt/sources.list \
-    && apt-get update \
-    && echo "ttf-mscorefonts-installer msttcorefonts/accepted-mscorefonts-eula select true" | debconf-set-selections \
+# Install Pandoc, LibreOffice and fonts. This image is public, so it contains only fonts that may be redistributed:
+# Liberation has the letter widths of Arial, Times New Roman and Courier New.
+RUN apt-get update \
     && apt-get install -y \
         pandoc \
         libreoffice \
         fonts-liberation \
-        ttf-mscorefonts-installer \
         fontconfig \
     && fc-cache -f -v \
     && rm -rf /var/lib/apt/lists/*
 
-# Copy custom Windows fonts (like Segoe UI) for high-fidelity LibreOffice rendering
+# Stands in for Segoe UI, with the same letter widths and line height (see fonts/LICENSE.txt)
 COPY fonts/ /usr/share/fonts/truetype/custom/
+COPY fonts/local.conf /etc/fonts/local.conf
 RUN fc-cache -f -v
 
 
@@ -39,6 +36,10 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 # Copy the rest of your application code (app.py, template, etc.)
 COPY . /app
+
+# Shown by /api/health, to check which image is running
+ARG APP_VERSION=local
+ENV APP_VERSION=$APP_VERSION
 
 # Expose the port FastAPI will run on
 EXPOSE 8000

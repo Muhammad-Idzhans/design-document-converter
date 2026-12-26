@@ -44,7 +44,9 @@ import {
 } from 'recharts';
 import { useRouter } from 'next/navigation';
 import dayjs from 'dayjs';
-import { resolveCost } from '@/lib/cost';
+import { costNote, resolveCost } from '@/lib/cost';
+import { fetchM365Task } from '@/lib/m365-stage-c';
+import { parseStoredTimestamp, storedTimestampMs } from '@/lib/timestamps';
 
 const { Title, Text } = Typography;
 
@@ -89,7 +91,8 @@ interface MonthlyDataPoint {
 export default function DashboardPage() {
     const router = useRouter();
     const [tasks, setTasks] = useState<any[]>([]);
-    const [settings, setSettings] = useState<any>(null);
+    const [m365Missing, setM365Missing] = useState(false);
+    const [hidden, setHidden] = useState(0);
     const [loading, setLoading] = useState(true);
     const [refreshing, setRefreshing] = useState(false);
     const [lastUpdated, setLastUpdated] = useState<string>('');
@@ -104,16 +107,22 @@ export default function DashboardPage() {
     const fetchData = async (isManual = false) => {
         if (isManual) setRefreshing(true);
         try {
-            const [historyRes, settingsRes] = await Promise.all([
+            // The same two lists as Document History, so that both pages count the same documents.
+            const [historyRes, m365Data] = await Promise.all([
                 fetch('/api/history'),
-                fetch('/api/settings')
+                fetchM365Task('/api/m365/entra/tasks').then(res => res.ok ? res.json() : null).catch(() => null)
             ]);
 
             const historyData = await historyRes.json();
-            const settingsData = await settingsRes.json();
+            const m365Tasks = Array.isArray(m365Data?.data) ? m365Data.data : null;
 
-            if (historyData.data) setTasks(historyData.data);
-            if (settingsData && !settingsData.error) setSettings(settingsData);
+            if (historyData.data) {
+                setTasks([...historyData.data, ...(m365Tasks ?? [])]
+                    .sort((a, b) => storedTimestampMs(b.createdAt) - storedTimestampMs(a.createdAt)));
+            }
+            else message.error("Failed to load existing document history.");
+            setHidden(historyData.hidden || 0);
+            setM365Missing(!m365Tasks);
             setLastUpdated(dayjs().format('h:mm:ss A'));
         } catch (error) {
             console.error("Dashboard fetch error:", error);
@@ -143,18 +152,21 @@ export default function DashboardPage() {
         let failedCount = 0;
         let inProgressCount = 0;
 
-        let totalVisionUsd = 0;
-        let totalLlmUsd = 0;
-        let totalCuUsd = 0;
-
-        const exchangeRate = Number(settings?.exchangeRate || 4.45);
+        let totalVisionMyr = 0;
+        let totalLlmMyr = 0;
+        let totalCuMyr = 0;
+        let withoutCost = 0; // finished documents whose cost is unknown
+        let incomplete = 0; // locked costs that leave out usage without a confirmed price
 
         tasks.forEach((task) => {
             // Cost calculation
-            const cost = resolveCost(task, settings);
+            const cost = resolveCost(task);
             if (cost) {
                 totalMyr += cost.costMyr;
                 totalUsd += cost.costUsd;
+                if (cost.notIncluded.length) incomplete++;
+            } else if (['completed', 'failed'].includes(task.status)) {
+                withoutCost++;
             }
 
             // Status counts
@@ -176,21 +188,11 @@ export default function DashboardPage() {
                 totalTokens += (tMetrics.total_tokens || (pTokens + cTokens));
             }
 
-            // Service Breakdown
-            if (task.cost_summary?.breakdown_usd) {
-                totalVisionUsd += task.cost_summary.breakdown_usd.vision || 0;
-                totalLlmUsd += task.cost_summary.breakdown_usd.llm || 0;
-                totalCuUsd += task.cost_summary.breakdown_usd.content_understanding || 0;
-            } else if (tMetrics) {
-                const vInRate = (settings?.visionInput ?? 2.50) / 1_000_000;
-                const vOutRate = (settings?.visionOutput ?? 10.00) / 1_000_000;
-                const lInRate = (settings?.llmInput ?? 2.00) / 1_000_000;
-                const lOutRate = (settings?.llmCompletion ?? 8.00) / 1_000_000;
-                const cuRate = (settings?.contentUnderstanding ?? 5.00) / 1_000;
-
-                totalVisionUsd += ((tMetrics.vision_tokens_prompt || 0) * vInRate) + ((tMetrics.vision_tokens_completion || 0) * vOutRate);
-                totalLlmUsd += ((tMetrics.llm_tokens_prompt || 0) * lInRate) + ((tMetrics.llm_tokens_completion || 0) * lOutRate);
-                totalCuUsd += (tMetrics.content_understanding_pages || 0) * cuRate;
+            // Service Breakdown: each document at its own exchange rate, so that the parts add up to the total
+            if (cost?.breakdownUsd) {
+                totalLlmMyr += cost.breakdownUsd.llm * cost.exchangeRate;
+                totalVisionMyr += cost.breakdownUsd.vision * cost.exchangeRate;
+                totalCuMyr += cost.breakdownUsd.contentUnderstanding * cost.exchangeRate;
             }
         });
 
@@ -198,11 +200,8 @@ export default function DashboardPage() {
         const successRate = totalDocs > 0 ? Math.round((completedCount / totalDocs) * 100) : 100;
         const avgCostMyr = completedCount > 0 ? (totalMyr / completedCount) : 0;
 
-        // Service breakdown in MYR
-        const visionMyr = totalVisionUsd * exchangeRate;
-        const llmMyr = totalLlmUsd * exchangeRate;
-        const cuMyr = totalCuUsd * exchangeRate;
-        const serviceTotalUsd = totalVisionUsd + totalLlmUsd + totalCuUsd;
+        const serviceTotalMyr = totalVisionMyr + totalLlmMyr + totalCuMyr;
+        const share = (myr: number) => ({ myr, pct: serviceTotalMyr > 0 ? Math.round((myr / serviceTotalMyr) * 100) : 0 });
 
         return {
             totalMyr,
@@ -216,13 +215,24 @@ export default function DashboardPage() {
             totalTokens,
             totalPromptTokens,
             totalCompletionTokens,
+            withoutCost,
+            incomplete,
             services: {
-                llm: { usd: totalLlmUsd, myr: llmMyr, pct: serviceTotalUsd > 0 ? Math.round((totalLlmUsd / serviceTotalUsd) * 100) : 0 },
-                vision: { usd: totalVisionUsd, myr: visionMyr, pct: serviceTotalUsd > 0 ? Math.round((totalVisionUsd / serviceTotalUsd) * 100) : 0 },
-                cu: { usd: totalCuUsd, myr: cuMyr, pct: serviceTotalUsd > 0 ? Math.round((totalCuUsd / serviceTotalUsd) * 100) : 0 },
+                llm: share(totalLlmMyr),
+                vision: share(totalVisionMyr),
+                cu: share(totalCuMyr),
             }
         };
-    }, [tasks, settings]);
+    }, [tasks]);
+
+    // What the totals leave out, so that an incomplete total never looks complete
+    const plural = (count: number) => `${count} document${count === 1 ? '' : 's'}`;
+    const costGaps = [
+        metrics.withoutCost > 0 && `${plural(metrics.withoutCost)} without a known cost not counted`,
+        metrics.incomplete > 0 && `${plural(metrics.incomplete)} with usage that has no confirmed price`,
+        hidden > 0 && `${plural(hidden)} without a recorded creator or environment not counted`,
+        m365Missing && 'Microsoft 365 documents could not be loaded',
+    ].filter(Boolean);
 
     // 2. Dynamic Document Type Aggregation (Supports any number of future document types)
     const documentTypeStats = useMemo(() => {
@@ -238,7 +248,7 @@ export default function DashboardPage() {
             groupMap[type].count += 1;
             if (task.status === 'completed') groupMap[type].completed += 1;
 
-            const cost = resolveCost(task, settings);
+            const cost = resolveCost(task);
             if (cost) groupMap[type].totalCostMyr += cost.costMyr;
         });
 
@@ -252,13 +262,13 @@ export default function DashboardPage() {
                 color: PRESET_COLORS[type] || DYNAMIC_PALETTE[index % DYNAMIC_PALETTE.length],
             }))
             .sort((a, b) => b.count - a.count);
-    }, [tasks, settings]);
+    }, [tasks]);
 
     // 3. Dynamic Year Options (includes current year and all years from tasks, sorted descending)
     const availableYears = useMemo(() => {
         const currentYear = dayjs().year();
         const taskYears = tasks
-            .map((t) => (t.createdAt ? dayjs(t.createdAt).year() : null))
+            .map((t) => { const created = parseStoredTimestamp(t.createdAt); return created ? dayjs(created).year() : null; })
             .filter((y): y is number => typeof y === 'number' && !isNaN(y));
         const allYears = Array.from(new Set([currentYear, ...taskYears]));
         return allYears.sort((a, b) => b - a);
@@ -279,8 +289,9 @@ export default function DashboardPage() {
         }));
 
         tasks.forEach((task) => {
-            if (!task.createdAt) return;
-            const taskDate = dayjs(task.createdAt);
+            const created = parseStoredTimestamp(task.createdAt);
+            if (!created) return;
+            const taskDate = dayjs(created);
             if (taskDate.year() !== selectedYear) return;
 
             const monthIdx = taskDate.month();
@@ -294,7 +305,7 @@ export default function DashboardPage() {
                 bucket.failedDocs += 1;
             }
 
-            const cost = resolveCost(task, settings);
+            const cost = resolveCost(task);
             if (cost) {
                 bucket.spendingMyr += cost.costMyr;
                 bucket.spendingUsd += cost.costUsd;
@@ -313,7 +324,7 @@ export default function DashboardPage() {
             spendingMyr: Math.round(b.spendingMyr * 100) / 100,
             spendingUsd: Math.round(b.spendingUsd * 100) / 100,
         }));
-    }, [tasks, selectedYear, settings]);
+    }, [tasks, selectedYear]);
 
     // Annual cumulative totals for the selected year
     const yearTotal = useMemo(() => {
@@ -519,15 +530,11 @@ export default function DashboardPage() {
             width: 130,
             align: 'right' as const,
             render: (_: any, record: any) => {
-                const cost = resolveCost(record, settings);
-                if (!cost) return '-';
+                const cost = resolveCost(record);
+                if (!cost) return <Tooltip title={costNote(record)}><span>-</span></Tooltip>;
                 return (
                     <Tooltip
-                        title={
-                            cost.isLocked
-                                ? `Rate locked at 1 USD = RM ${cost.exchangeRate.toFixed(2)}`
-                                : `Estimated using current rate: 1 USD = RM ${cost.exchangeRate.toFixed(2)}`
-                        }
+                        title={costNote(record)}
                     >
                         <span className="fw-medium" style={{ whiteSpace: 'nowrap', cursor: 'help' }}>
                             RM{cost.costMyr.toFixed(2)}{' '}
@@ -544,7 +551,10 @@ export default function DashboardPage() {
             dataIndex: 'createdAt',
             key: 'date',
             width: 120,
-            render: (text: string) => text ? dayjs(text).format('D MMM, h:mm A') : '-'
+            render: (text: string) => {
+                const created = parseStoredTimestamp(text);
+                return created ? dayjs(created).format('D MMM, h:mm A') : '-';
+            }
         }
     ];
 
@@ -618,6 +628,9 @@ export default function DashboardPage() {
                                 <span>•</span>
                                 <span>Avg RM {metrics.avgCostMyr.toFixed(2)}/doc</span>
                             </div>
+                            {costGaps.length > 0 && (
+                                <div className="text-muted small mt-1">{costGaps.join('. ')}.</div>
+                            )}
                         </Card>
                     </Col>
 
@@ -795,7 +808,7 @@ export default function DashboardPage() {
                                             </div>
                                             <div>
                                                 <div className="fw-medium text-dark" style={{ fontSize: '14px' }}>LLM Synthesis</div>
-                                                <div className="text-muted" style={{ fontSize: '11px' }}>GPT-4.1 / GPT-4o drafting</div>
+                                                <div className="text-muted" style={{ fontSize: '11px' }}>Outline, drafting and overviews</div>
                                             </div>
                                         </div>
                                         <div className="text-end">
@@ -815,7 +828,7 @@ export default function DashboardPage() {
                                             </div>
                                             <div>
                                                 <div className="fw-medium text-dark" style={{ fontSize: '14px' }}>Vision Analysis</div>
-                                                <div className="text-muted" style={{ fontSize: '11px' }}>GPT-4o slide & diagram vision</div>
+                                                <div className="text-muted" style={{ fontSize: '11px' }}>Slide & diagram analysis</div>
                                             </div>
                                         </div>
                                         <div className="text-end">

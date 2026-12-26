@@ -1,0 +1,43 @@
+# Only the files the image needs are sent to Docker. Everything else in this folder
+# (environment files, keys, logs, generated or reference documents, tests, local
+# output) stays out of the build context. Add any new runtime file here.
+*
+
+# Python modules
+!app_test.py
+!config.py
+!task_manager.py
+!pricing.py
+!chat_request.py
+!model_pricing.json
+!doc_styles.py
+!design_doc_agents.py
+!final_config_agents.py
+!final_config_docx.py
+
+# Microsoft 365 renderer
+!entra_api.py
+!group_excel_embed.py
+!m365_doc_styles.py
+!m365_allow.lua
+!m365_final_config_agents.py
+!m365_final_config_docx.py
+!defender_config.py
+!exchange_config.py
+!intune_config.py
+!purview_config.py
+!sharepoint_config.py
+!teams_config.py
+
+# Dependencies, document template and assets
+!requirements.txt
+!enfrasys_template.docx
+!enfrasys-logo.jpg
+!fonts
+fonts/*
+!fonts/DocgenSans-*.ttf
+!fonts/LICENSE.txt
+!fonts/local.conf
+!media
+media/*
+!media/groups_excel_icon.emf
