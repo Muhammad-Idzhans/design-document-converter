@@ -167,6 +167,11 @@ COSMOS_DB_KEY="<your-cosmos-key>"
 COSMOS_DB_DATABASE="design-doc-generator"
 COSMOS_DB_TASKS_CONTAINER="tasks"
 COSMOS_DB_SETTINGS_CONTAINER="settings"
+# This environment's own price settings, the same name as in the frontend
+COSMOS_DB_SETTINGS_DOCUMENT_ID="<settings-document-id>"
+
+# ─── Shared secret between frontend and backend (32 or more characters, the same in both) ───
+ENTRA_RENDER_SECRET="<generate-random-secret-key>"
 
 # ─── Environment Prefix & Directory Config ───
 ENV_PREFIX="dev-"
@@ -188,6 +193,10 @@ COSMOS_DB_KEY="<your-cosmos-key>"
 COSMOS_DB_DATABASE="design-doc-generator"
 COSMOS_DB_SETTINGS_CONTAINER="settings"
 COSMOS_DB_TASKS_CONTAINER="tasks"
+COSMOS_DB_SETTINGS_DOCUMENT_ID="<settings-document-id>"
+
+# ─── Shared secret between frontend and backend ───
+ENTRA_RENDER_SECRET="<same-value-as-the-backend>"
 
 # ─── Application Authentication (Microsoft Entra ID / NextAuth) ───
 ENFRASYS_APPLICATION_CLIENT_ID="<your-app-client-id>"
@@ -204,6 +213,8 @@ NEXT_PUBLIC_AZURE_CLIENT_ID="<your-msal-client-id>"
 # Set to "false" in production to enforce Microsoft SSO.
 NEXT_PUBLIC_DISABLE_AUTH=true
 ```
+
+All names, including the optional ones for Microsoft 365, are explained in `nextjs-frontend/.env.example`. Never put real values in a file that Git tracks.
 
 ---
 
@@ -241,20 +252,24 @@ The platform separates backend workloads into three environments:
 - **`python-backend-test`**: Containerized testing environment deployed to Azure Web App.
 - **`python-backend-prod`**: Containerized production environment deployed to Azure Web App.
 
-### 1. Build and Push Docker Containers
+**Test and Production are separate.** A document belongs to the environment that created it, also when a database is shared: `ENV_PREFIX` marks the documents of Development and Test and stays unset in Production, and each environment has its own storage container. Set `AZURE_BLOB_CONTAINER_NAME` in every environment. Each environment also has its own sign-in session secret, shared backend secret, settings document and certificate.
 
-#### **Testing Deployment:**
-```bash
-cd python-backend-test
-docker build --no-cache -t idzhans01/enfrasys-doc-gen:test .
-docker push idzhans01/enfrasys-doc-gen:test
-```
+**Older documents without a recorded creator** stay stored, but are closed. Members named by object id in the frontend setting `LEGACY_DOCUMENT_READERS` can open the finished ones; without this setting nobody can. Guests never can, and nobody can delete them.
 
-#### **Production Deployment:**
-```bash
-cd python-backend-prod
-docker build --no-cache -t idzhans01/enfrasys-doc-gen:latest .
-docker push idzhans01/enfrasys-doc-gen:latest
+### 1. Docker Images
+
+- Images are built, tested and published only from the Test project, never from this repository.
+- Docker Hub has two tags: `test` for Azure Test and `latest` for Production.
+- `latest` is given to the exact image that was validated on Azure Test, by its digest and only after written release approval. The image is not built again. `/api/health` shows the version that runs.
+- Nobody builds an image from `python-backend-prod`. The folder is the source copy of the validated image, and the deployment workflow compares it with `release-source.txt`.
+- Nobody builds an image for `latest`: that would replace the released image with an untested one. Azure may load `latest` at any restart, so it is moved only inside the release window.
+- Every published image is archived with its version, digest and commit in the Test project. The archive is the way back.
+
+Give the validated image to Production. The second command must print the same digest:
+
+```powershell
+docker buildx imagetools create --prefer-index=false -t idzhans01/enfrasys-doc-gen:latest idzhans01/enfrasys-doc-gen@sha256:<digest>
+docker buildx imagetools inspect idzhans01/enfrasys-doc-gen:latest --format "{{.Manifest.Digest}}"
 ```
 
 ### 2. Azure Web App Configuration (Linux Container)
@@ -263,7 +278,7 @@ Create or configure an **Azure App Service (Linux Web App)** with the following 
 - **Publish:** Container
 - **Operating System:** Linux
 - **Plan:** P0v3 or higher (Recommended for memory-intensive Pandoc and LibreOffice operations)
-- **Container Registry:** Docker Hub (`idzhans01/enfrasys-doc-gen:latest` or `test`)
+- **Container Registry:** Docker Hub (`idzhans01/enfrasys-doc-gen:latest` in Production, `test` in Test)
 - **Port:** `8000`
 
 #### **Required Azure App Service Application Settings:**
@@ -271,8 +286,7 @@ Create or configure an **Azure App Service (Linux Web App)** with the following 
 | Variable | Value | Purpose |
 |---|---|---|
 | `WEBSITES_PORT` | `8000` | Routes external HTTP traffic to FastAPI |
-| `WEBSITES_ENABLE_APP_SERVICE_STORAGE` | `true` | Mounts persistent disk volume |
-| `OUTPUT_DIR` | `/home/site/wwwroot/outputs` | Stores temporary generation scratch files |
+| `WEBSITES_ENABLE_APP_SERVICE_STORAGE` | `false` | Work files stay inside the container; finished files are in Blob Storage |
 | `AZURE_STORAGE_CONNECTION_STRING` | `<your-connection-string>` | Connects to Azure Blob Storage |
 | `AZURE_BLOB_CONTAINER_NAME` | `prod-enfrasysdocgen-storage` | Specifies active storage container |
 | `COSMOS_DB_URI` | `<your-cosmos-uri>` | Connects to Azure Cosmos DB |
@@ -280,6 +294,12 @@ Create or configure an **Azure App Service (Linux Web App)** with the following 
 | `COSMOS_DB_DATABASE` | `design-doc-generator` | Cosmos DB database name |
 | `COSMOS_DB_TASKS_CONTAINER` | `tasks` | Container storing task records |
 | `COSMOS_DB_SETTINGS_CONTAINER` | `settings` | Container storing pricing configurations |
+| `COSMOS_DB_SETTINGS_DOCUMENT_ID` | `<settings-document-id>` | This environment's own price settings; same value in the frontend |
+| `ENTRA_RENDER_SECRET` | `<random-secret>` | Shared secret with the frontend, own value per environment. Without it every request is refused |
+| `ENV_PREFIX` | unset in Production | Marks the documents of Development and Test |
+| `PPTX_CONVERSION_TIMEOUT` | `<seconds>` | Time limit for reading a presentation |
+| `ORCHESTRATOR_REASONING_EFFORT`, `WRITER_REASONING_EFFORT`, `VISION_REASONING_EFFORT` | `<effort>` | Only for models that need it; set together with the model names |
+| `ENTRA_ALLOW_LINUX_RENDERING` | `<switch>` | Only with Microsoft 365 documents |
 | `CONTENT_UNDERSTANDING_ENDPOINT` | `<cu-endpoint>` | Azure Content Understanding endpoint |
 | `CONTENT_UNDERSTANDING_KEY` | `<cu-key>` | Azure Content Understanding key |
 | `AZURE_OPENAI_ENDPOINT` | `<vision-endpoint>` | Azure OpenAI Vision endpoint |
@@ -291,13 +311,34 @@ Create or configure an **Azure App Service (Linux Web App)** with the following 
 | `WRITER_DEPLOYMENT` | `gpt-4.1` | Writer model deployment |
 | `AGENT_ASSISTANT_ID` | `<agent-id>` | Design doc orchestrator ID |
 | `FINAL_CONFIG_AGENT_ID` | `enfrasys-final-config-writer:2` | Final config writer agent ID |
-| `CORS_ORIGINS` | `https://your-frontend-domain.com` | Whitelists frontend domain |
+| `CORS_ORIGINS` | optional | Not needed: pages reach the backend through the frontend's server |
 
 > [!TIP]
 > Make sure **Always On** is enabled under **Settings -> Configuration -> General settings** to eliminate container cold-start latency.
 
-### 3. Frontend Deployment (Vercel or Azure Web App)
-Deploy the `nextjs-frontend` directory to **Vercel** or an **Azure Web App (Node.js)**, ensuring all variables from `.env.local` are supplied in the hosting environment settings.
+### 3. Frontend Deployment (Azure Web App)
+**A push or merge to `main` deploys the Production frontend automatically**, through the GitHub workflow **Deploy frontend to Azure Production** (`.github/workflows/main_design-document-converter.yml`). Before anything reaches Azure it checks that:
+
+- the source is the one validated on Azure Test (`release-source.txt`), and its backend version is released in the workflow's own list;
+- the tests, the type check and the build pass, and the built site requires sign-in;
+- the publish profile and the App Service settings belong to Production;
+- the Production backend already runs the released version and accepts only requests from the frontend.
+
+If a check fails, the running site is not changed. The workflow can also be started by hand; without **deploy** ticked it only checks.
+
+Runtime settings are in the App Service. Values starting with `NEXT_PUBLIC_` are part of the build and come from the workflow and its repository variables. `NEXT_PUBLIC_DISABLE_AUTH` must be `false` on every hosted site.
+
+### 4. Release and Rollback
+
+1. Validate the version on Azure Test and get the written release approval.
+2. In a pull request, add the backend version to `APPROVED_VERSIONS` in the workflow. The repository owner reviews it. Do not merge yet.
+3. Give `latest` the validated digest, save the backend settings and check the version at `/api/health`.
+4. Save the frontend settings, then merge. The workflow deploys the frontend.
+5. If only a backend check failed, correct the backend and use **Re-run failed jobs**.
+
+**Rollback, frontend:** revert the commit that caused the problem; the push deploys the state before it. Never revert the commit that introduced the present workflow.
+
+**Rollback, backend:** give `latest` the image of the last released version again, from its archive, and restart the backend. Frontend and backend must fit together: the workflow refuses a frontend whose backend version is not running.
 
 ---
 
@@ -403,7 +444,7 @@ design-document-converter/
 │
 ├── media/                                   # Application screenshots & UI diagrams
 ├── sample-testing-document/                 # Test PowerPoint presentations
-└── deployment-command.txt                   # Quick-reference Docker build commands
+└── deployment-command.txt                   # Rules for Docker images
 ```
 
 ---

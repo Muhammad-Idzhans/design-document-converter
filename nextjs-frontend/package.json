@@ -16,9 +16,11 @@
     "antd": "^6.3.5",
     "bootstrap": "^5.3.8",
     "docx-preview": "^0.3.7",
+    "jose": "^4.15.9",
     "jszip": "^3.10.1",
-    "next": "16.1.7",
+    "next": "16.5.3",
     "next-auth": "^4.24.15",
+    "openid-client": "^5.7.1",
     "react": "19.2.3",
     "react-dom": "19.2.3",
     "recharts": "^3.10.1"
@@ -29,7 +31,7 @@
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "eslint": "^9",
-    "eslint-config-next": "16.1.7",
+    "eslint-config-next": "16.5.3",
     "tailwindcss": "^4",
     "typescript": "^5"
   }

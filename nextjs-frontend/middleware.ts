@@ -31,7 +31,7 @@ export const config = {
     "/",
     "/dashboard",
     "/generate/:path*",
-    "/history",
+    "/history/:path*",
     "/settings",
   ],
 };

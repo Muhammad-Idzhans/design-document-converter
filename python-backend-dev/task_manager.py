@@ -7,15 +7,17 @@ Azure Blob Storage uploads for generated documents.
 
 import os
 import json
+import re
 import shutil
 import datetime
 from typing import Optional, Dict, Any, List
 
 from config import (
-    TASKS_FILE, TASKS_LOCK, UPLOAD_DIR,
+    TASKS_FILE, TASKS_LOCK, UPLOAD_DIR, ENV_PREFIX,
     cosmos_tasks_container, BlobServiceClient, AZURE_BLOB_CONTAINER_NAME
 )
-from pricing import compute_cost_summary
+from pricing import compute_cost_summary, unpriced_reason
+from chat_request import add_llm_usage
 
 # Fields to remove from Cosmos DB documents before upserting (large or ephemeral)
 COSMOS_EXCLUDED_FIELDS = {
@@ -49,6 +51,37 @@ def save_tasks(tasks_dict: Dict[str, Any]) -> None:
             json.dump(tasks_dict, f, indent=4, ensure_ascii=False, default=str)
 
 
+def record_model_usage(task_id: str, deployment: str, result: Any) -> None:
+    """Add one response to the task's usage by deployment (cost_metrics["llm_usage"]), so the cost can be priced per
+    model. The existing llm_tokens_prompt / llm_tokens_completion totals are still kept by the callers."""
+    try:
+        task = get_task(task_id)
+        if task and "cost_metrics" in task:
+            add_llm_usage(task["cost_metrics"], deployment, result)
+            update_task(task_id, {"cost_metrics": task["cost_metrics"]})
+    except Exception as e:
+        # Recording usage must never lose a response that was already generated.
+        print(f"[usage] Could not record model usage: {type(e).__name__}")
+
+
+def record_service_usage(task_id: str, *, content_understanding: Any = None, web_searches: int = 0) -> None:
+    """Keep the billable units Content Understanding reports, and the number of web searches the writer agent made."""
+    usage = content_understanding.get("usage") if isinstance(content_understanding, dict) else None
+    if not isinstance(usage, dict) and not web_searches:
+        return
+    try:
+        task = get_task(task_id)
+        if task and "cost_metrics" in task:
+            metrics = task["cost_metrics"]
+            if isinstance(usage, dict):
+                metrics["content_understanding_usage"] = usage
+            if web_searches:
+                metrics["web_search_calls"] = metrics.get("web_search_calls", 0) + web_searches
+            update_task(task_id, {"cost_metrics": metrics})
+    except Exception as e:
+        print(f"[usage] Could not record service usage: {type(e).__name__}")
+
+
 def finalize_task_record(task_id: str, raw_task: Dict[str, Any]) -> Dict[str, Any]:
     """
     Prepare a lean, locked metadata document for Cosmos DB:
@@ -63,11 +96,16 @@ def finalize_task_record(task_id: str, raw_task: Dict[str, Any]) -> Dict[str, An
     if "isDeleted" not in task_record:
         task_record["isDeleted"] = False
 
-    # 1. Lock generation cost snapshot if missing
+    # 1. Lock generation cost snapshot if missing. A locked cost is never replaced. A deployment without a confirmed
+    #    price leaves the cost unlocked, with the reason recorded, instead of pricing it with another model's rates.
     if "cost_summary" not in task_record or not task_record["cost_summary"]:
         cost_summary = compute_cost_summary(task_record.get("cost_metrics"))
         if cost_summary:
             task_record["cost_summary"] = cost_summary
+        else:
+            reason = unpriced_reason(task_record.get("cost_metrics"))
+            if reason:
+                task_record["cost_lock_skipped"] = reason[:500]
 
     # 2. Ensure blobPath is set
     if not task_record.get("blobPath"):
@@ -126,17 +164,63 @@ def update_task(task_id: str, updates: Dict[str, Any]) -> None:
                 print(f"[CosmosDB/Cleanup] Failed to upsert/cleanup task {task_id}: {e}")
 
 
+ENTRA_DOCUMENT_TYPE = "Microsoft 365 Final Configuration"
+ENTRA_BLOB_PREFIX = "entra-history/"
+
+
+def is_entra_task(task_id: str, record: Optional[Dict[str, Any]] = None) -> bool:
+    if str(task_id).lower().startswith("entra-"):
+        return True
+    if not record:
+        return False
+    return (record.get("documentType") == ENTRA_DOCUMENT_TYPE
+            or any(str(record.get(key, "")).lower().startswith("entra-") for key in ("id", "taskId")))
+
+
+# Every Design Document and Azure Resources id this application has issued: 12 hexadecimal characters or a UUID, with an
+# optional environment prefix.
+TASK_ID_PATTERN = re.compile(
+    r"(?P<prefix>[a-z]{1,8}-)?(?:[0-9a-f]{12}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})")
+
+
+def document_environment() -> Dict[str, str]:
+    """The environment this backend works for. Test and Production share one task database and one storage account."""
+    return {"name": ENV_PREFIX.rstrip("-") or "production", "prefix": ENV_PREFIX,
+            "container": os.getenv("AZURE_BLOB_CONTAINER_NAME", AZURE_BLOB_CONTAINER_NAME)}
+
+
+def in_this_environment(task_id: str, record: Dict[str, Any]) -> bool:
+    """Whether the stored facts show that this document belongs to this environment. Nothing is guessed.
+
+    The facts are the environment written into new records, the storage container and the id prefix; one that points
+    elsewhere is enough to refuse. An id without a prefix proves nothing by itself, so such a record also needs one of the
+    other two. Microsoft 365 records from before the environment was written belong to "dev": only Test and local
+    development could create them. The frontend applies the same rules to its list (lib/document-environment.ts)."""
+    here = document_environment()
+    storage = record.get("storage")
+    container = storage.get("container") if isinstance(storage, dict) else None
+    environment = record.get("environment")
+    if environment not in (None, here["name"]) or container not in (None, "", here["container"]):
+        return False
+    if is_entra_task(task_id, record):
+        return environment is not None or here["name"] == "dev"
+    match = TASK_ID_PATTERN.fullmatch(task_id)
+    return bool(match and (match["prefix"] or "") == ENV_PREFIX and (ENV_PREFIX or environment or container))
+
+
 def get_task(task_id: str) -> Optional[Dict[str, Any]]:
+    if is_entra_task(task_id):
+        return None
     tasks = load_tasks()
     task = tasks.get(task_id)
     if task:
-        return task
+        return None if is_entra_task(task_id, task) else task
         
     # Phase 3 fallback: if not in local JSON, try Cosmos DB
     if cosmos_tasks_container is not None:
         try:
             response = cosmos_tasks_container.read_item(item=task_id, partition_key=task_id)
-            return response
+            return None if is_entra_task(task_id, response) else response
         except Exception:
             # Usually means Not Found (404)
             pass

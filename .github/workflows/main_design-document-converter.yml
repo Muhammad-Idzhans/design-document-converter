@@ -1,52 +1,528 @@
-name: Build and deploy Node.js app to Azure Web App - enfrasys-document-generator
+# Tests and builds nextjs-frontend, then deploys it to the Azure Production frontend.
+#   Push or merge to main           deploys automatically after every check passes
+#   Manual run, "deploy" ticked     the same, for example to repeat a deployment
+#   Manual run, "deploy" unticked   checks only (the default)
+# Only the newest commit on main is deployed. The backend is never deployed here: switch it first, otherwise the deploy job
+# stops without changing the site; then use "Re-run failed jobs". No Docker image is built, tagged or published here either.
+#
+# The backend version of a commit is computed from its files. Which versions may go to Production is written in the job
+# "source"; a new one needs a reviewed change of that list. A push with any other version fails before anything is built.
+#
+# Roll back by reverting the commit that caused the problem. Never revert the commit that introduced these checks: the push
+# would bring back the old workflow, which deploys without them.
+#
+# Repository settings (Settings > Secrets and variables > Actions):
+#   variable PROD_MSAL_CLIENT_ID         Client Tenant Connection app registration (inlined into the browser code)
+#   variable PROD_M365_HOSTED            leave out at first. 1 includes hosted Microsoft 365 collection
+#   variable PROD_TEAMS_CLIENT_ID        optional, with the above: the dedicated Teams app registration
+#   variable PROD_SHAREPOINT_CLIENT_ID   optional, with the above: the dedicated SharePoint app registration
+#   secret   AZURE_PUBLISH_PROFILE_DOCGEN_FRONTEND  exists already: publish profile of enfrasys-document-generator
+# Settings > Environments > Production: with required reviewers, every deployment waits for their approval; without them it
+# starts as soon as the checks pass. Only the owner of the repository can change this.
+#
+# release-source.txt (repository root) is the list of files that was validated on Azure Test, made in the Test repository:
+#   git ls-tree -r <validated commit> nextjs-frontend python-backend-test > release-source.txt
+name: Deploy frontend to Azure Production
 
 on:
   push:
-    branches:
-      - main
+    branches: [main]
   workflow_dispatch:
+    inputs:
+      deploy:
+        description: Deploy to Azure PRODUCTION (leave unticked to build and check only)
+        type: boolean
+        default: false
+      backend_version:
+        description: Optional. Backend version this run must have, 12 characters. Empty = the version of the commit
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+# Runs that may deploy take turns, and a newer one replaces a waiting older one. A running deployment is never cut off.
+# Runs that only check get their own group, so they cannot cancel a waiting deployment.
+concurrency:
+  group: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.deploy) && 'azure-production-frontend' || format('azure-production-check-{0}', github.run_id) }}
+  cancel-in-progress: false
 
 env:
-  AZURE_WEBAPP_NAME: enfrasys-document-generator
-  NODE_VERSION: "22.x"
+  WEBAPP_NAME: enfrasys-document-generator
+  WEBAPP_HOST: enfrasys-document-generator-bzh5fseuc7b4ehah.southeastasia-01.azurewebsites.net
+  SCM_HOST: enfrasys-document-generator-bzh5fseuc7b4ehah.scm.southeastasia-01.azurewebsites.net
+  BACKEND_HOST: enfrasys-document-generator-backend-cxfpe9gma4aseyhz.southeastasia-01.azurewebsites.net
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
-  build-and-deploy:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
+  guard:
+    # Runs first and fails with a reason; the other jobs then do not start.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Check the start of this run
+        env:
+          BACKEND_VERSION: ${{ inputs.backend_version }}
+        run: |
+          stop() { echo "::error::$1"; exit 1; }
+          case "$GITHUB_EVENT_NAME" in push|workflow_dispatch) ;; *) stop "This workflow does not run for $GITHUB_EVENT_NAME." ;; esac
+          [ "$GITHUB_REPOSITORY" = Muhammad-Idzhans/design-document-converter ] || stop "This workflow belongs to another repository."
+          [ "$GITHUB_REF" = refs/heads/main ] || stop "Start this workflow from the branch main, not from $GITHUB_REF_NAME."
+          [[ "$BACKEND_VERSION" =~ ^([0-9a-f]{12})?$ ]] || stop "backend_version must be empty or the 12 characters that /api/health shows."
 
+  source:
+    needs: guard
+    # Production must be built from the files validated on Test, and python-backend-prod must be the source of the image.
+    # The version must also be released. The jobs that test and build start only after both checks.
+    if: github.repository == 'Muhammad-Idzhans/design-document-converter' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      backend_version: ${{ steps.validated.outputs.version }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Check that the source is the validated one
+        id: validated
+        shell: python3 -I {0}
+        env:
+          BACKEND_VERSION: ${{ inputs.backend_version }}
+        run: |
+          import hashlib, os, re, subprocess, sys
+
+          def stop(message):
+              print(f"::error::{message}", flush=True)
+              sys.exit(1)
+
+          def files(text):
+              return {path: sha for mode, kind, sha, path in (re.split(r"[ \t]", line, maxsplit=3) for line in text.splitlines() if line)}
+
+          def git(*args):
+              return subprocess.run(["git", "-c", "core.quotepath=off", *args], check=True, capture_output=True).stdout
+
+          def tree(entries):
+              """Git's checksum of a folder. All files are ordinary files (mode 100644); anything else gives another checksum."""
+              items = {}
+              for path, sha in entries.items():
+                  name, _, rest = path.partition("/")
+                  if rest: items.setdefault(name, {})[rest] = sha
+                  else: items[name] = sha
+              body = b""
+              for name in sorted(items, key=lambda n: n + ("/" if isinstance(items[n], dict) else "")):
+                  folder = isinstance(items[name], dict)
+                  body += (b"40000 " if folder else b"100644 ") + name.encode() + b"\0" + bytes.fromhex(tree(items[name]) if folder else items[name])
+              return hashlib.sha1(b"tree %d\0" % len(body) + body).hexdigest()
+
+          here = files(git("ls-tree", "-r", "HEAD").decode())
+          if "release-source.txt" not in here:
+              stop("release-source.txt is missing.")
+          listed = files(git("show", "HEAD:release-source.txt").decode())
+          part = lambda source, folder: {p[len(folder) + 1:]: s for p, s in source.items() if p.startswith(folder + "/")}
+
+          # 1. The checksum computed from the list is the version that the image reports. Only a released one gets further.
+          backend = part(listed, "python-backend-test")
+          if not backend:
+              stop("release-source.txt lists no backend files.")
+          version = tree(backend)[:12]
+          if os.environ["BACKEND_VERSION"] not in ("", version):
+              stop(f"release-source.txt describes backend version {version}, not the one entered for this run.")
+
+          # 2. python-backend-prod has the same files. Only the name app.py and the two lines that mention it differ.
+          prod, wrong = part(here, "python-backend-prod"), []
+          for path, sha in backend.items():
+              if path == "app_test_original.py":
+                  continue  # not part of the image
+              target = "app.py" if path == "app_test.py" else path
+              found = prod.get(target)
+              if path in ("Dockerfile", ".dockerignore") and found:
+                  old, new = (b'"uvicorn", "app:app"', b'"uvicorn", "app_test:app"') if path == "Dockerfile" else (b"!app.py", b"!app_test.py")
+                  text = git("cat-file", "blob", found).replace(old, new, 1)
+                  found = hashlib.sha1(b"blob %d\0" % len(text) + text).hexdigest()
+              if found != sha:
+                  wrong.append("python-backend-prod/" + target)
+
+          # 3. The website has the same files. .gitignore may differ; environment files are never used (see the build job).
+          site, listed_site = part(here, "nextjs-frontend"), part(listed, "nextjs-frontend")
+          allowed = {".gitignore", ".env.production"}
+          wrong += ["nextjs-frontend/" + p for p in sorted({*site, *listed_site} - allowed) if site.get(p) != listed_site.get(p)]
+          if not listed_site or wrong:
+              stop("Not the validated source: " + (", ".join(wrong[:20]) or "no website files are listed"))
+          print(f"Backend {version} and website {tree(listed_site)[:12]} are the sources validated on Azure Test.")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"version={version}\n")
+
+      - name: Check the release approval
+        env:
+          DEPLOY: ${{ github.event_name == 'push' || inputs.deploy }}
+          BACKEND_VERSION: ${{ steps.validated.outputs.version }}
+          # Backend versions released for Production, separated by spaces. Add one only in a reviewed pull request, after
+          # the written release approval of the Production owner.
+          APPROVED_VERSIONS: "ef25e047232f"
+          # Never released, whatever the list above says. The reasons are in the private release notes.
+          REFUSED_VERSIONS: "285d57d1031d"
+        run: |
+          stop() { echo "::error::$1"; exit 1; }
+          [[ "$BACKEND_VERSION" =~ ^[0-9a-f]{12}$ ]] || stop "The backend version of this commit is unknown."
+          if [ "$DEPLOY" != true ]; then echo "Checks only. Nothing is deployed."; exit 0; fi
+          [[ " $REFUSED_VERSIONS " != *" $BACKEND_VERSION "* ]] \
+            || stop "Backend $BACKEND_VERSION must not go to Production. See the private release notes."
+          [[ " $APPROVED_VERSIONS " == *" $BACKEND_VERSION "* ]] \
+            || stop "Backend $BACKEND_VERSION is not released for Production. Add it to APPROVED_VERSIONS in a reviewed pull request."
+          echo "Backend $BACKEND_VERSION is released for Production."
+
+  test:
+    needs: source
+    # The collector tests check Windows paths and run Windows PowerShell; on Linux many are skipped and three fail.
+    if: github.repository == 'Muhammad-Idzhans/design-document-converter' && github.ref == 'refs/heads/main'
+    runs-on: windows-2025
+    timeout-minutes: 30
     defaults:
       run:
+        shell: bash
         working-directory: nextjs-frontend
-
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
+      - name: Keep line endings as committed
+        run: git config --global core.autocrlf false
+        working-directory: .
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: "npm"
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+          cache: npm
           cache-dependency-path: nextjs-frontend/package-lock.json
 
       - name: Install dependencies
-        run: npm install
+        run: npm ci
 
-      - name: Build Next.js App
+      - name: Test
+        run: node --test "tests/*.test.mjs"
+
+  build:
+    needs: source
+    if: github.repository == 'Muhammad-Idzhans/design-document-converter' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+        working-directory: nextjs-frontend
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: nextjs-frontend/package-lock.json
+
+      - name: Check build configuration
+        env:
+          MSAL_CLIENT_ID: ${{ vars.PROD_MSAL_CLIENT_ID }}
+          M365_HOSTED: ${{ vars.PROD_M365_HOSTED }}
+        run: |
+          case "$M365_HOSTED" in ''|1) ;; *) echo "::error::Set the repository variable PROD_M365_HOSTED to 1 or delete it."; exit 1 ;; esac
+          if ! [[ "$MSAL_CLIENT_ID" =~ ^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$ ]]; then
+            echo "::error::Set the repository variable PROD_MSAL_CLIENT_ID to an application (client) id."; exit 1
+          fi
+          # The repository keeps nextjs-frontend/.env.production from the old deployment. It could add settings (such as an
+          # authentication bypass) to the build, so this copy on the runner goes without it. The repository is not changed.
+          find . -maxdepth 1 -name '.env*' ! -name .env.example -print -delete
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Type check
+        run: npx tsc --noEmit
+
+      - name: Build
+        env:
+          NEXT_PUBLIC_API_URL: https://${{ env.BACKEND_HOST }}
+          NEXT_PUBLIC_AZURE_CLIENT_ID: ${{ vars.PROD_MSAL_CLIENT_ID }}
+          NEXT_PUBLIC_DISABLE_AUTH: "false"
+          NEXT_PUBLIC_M365_HOSTED: ${{ vars.PROD_M365_HOSTED }}
+          NEXT_PUBLIC_TEAMS_CLIENT_ID: ${{ vars.PROD_TEAMS_CLIENT_ID }}
+          NEXT_PUBLIC_SHAREPOINT_CLIENT_ID: ${{ vars.PROD_SHAREPOINT_CLIENT_ID }}
+          NEXT_TELEMETRY_DISABLED: "1"
         run: npm run build
 
-      - name: Prepare standalone package
+      - name: Package the standalone server
+        env:
+          M365_HOSTED: ${{ vars.PROD_M365_HOSTED }}
         run: |
-          cp -r .next/static .next/standalone/.next/static
-          cp -r public .next/standalone/public
-          cd .next/standalone && npm pkg set scripts.start="node server.js"
+          site="$RUNNER_TEMP/site"
+          mkdir "$site"
+          # Only what the server needs: the build also copies sources and tests into the standalone folder.
+          cp -rL .next/standalone/{.next,node_modules,package.json,server.js} "$site/"
+          cp -r .next/static "$site/.next/static"
+          cp -r public "$site/public"
+          # PowerShell and the Microsoft modules that the hosted collectors start; pinned and checked by the script.
+          if [ "$M365_HOSTED" = 1 ]; then bash m365-runtime/build.sh "$site"; fi
+          (cd "$site" && zip -qr "$RUNNER_TEMP/site.zip" .)
 
-      - name: Deploy to Azure Web App (enfrasysdemos)
-        uses: azure/webapps-deploy@v3
+      - name: Check the package
+        run: |
+          mkdir "$RUNNER_TEMP/check"
+          cd "$RUNNER_TEMP/check"
+          unzip -q "$RUNNER_TEMP/site.zip"
+          hosts=$(grep -rhoE '[a-zA-Z0-9.-]+\.azurewebsites\.net' .next server.js | sort -u || true)
+          if [ "$hosts" != "$BACKEND_HOST" ]; then
+            echo "::error::The build must use only the Production backend. Hosts found: ${hosts:-none}"; exit 1
+          fi
+          # Pages call the backend only through the signed-in server routes.
+          if grep -rqF "$BACKEND_HOST" .next/static; then echo "::error::The browser code must not call the backend directly."; exit 1; fi
+          private=$(find . -path ./node_modules -prune -o -type f \( -name '.env*' -o -name '*.pem' -o -name '*.pfx' \
+            -o -name '*.key' -o -iname '*.publishsettings' -o -name '*.docx' -o -name '*.pptx' -o -name 'tasks_db.json' \
+            -o -name '*.md' \) -print)
+          if [ -n "$private" ]; then
+            echo "::error::Files that must not be deployed: $private"; exit 1
+          fi
+
+      - name: Check sign-in protection on the packaged server
+        env:
+          PORT: "8080"
+          HOSTNAME: 127.0.0.1
+          NEXTAUTH_URL: http://127.0.0.1:8080
+          NEXTAUTH_SECRET: placeholder-for-this-check-only
+        run: |
+          cookie="next-auth.session-token=$(node -e 'require("next-auth/jwt").encode({ token: { sub: "check" }, secret: process.env.NEXTAUTH_SECRET }).then(console.log)')"
+          cd "$RUNNER_TEMP/check"
+          node server.js & server=$!
+          trap 'kill $server' EXIT
+          curl -s -o /dev/null --retry 30 --retry-delay 1 --retry-connrefused http://127.0.0.1:8080/
+          expect() {
+            status=$(curl -s -o /dev/null -w '%{http_code}' -X "$2" "http://127.0.0.1:8080$3")
+            echo "$2 $3: $status"
+            [ "$status" = "$1" ] || { echo "::error::$2 $3 returned $status, expected $1."; exit 1; }
+          }
+          expect 200 GET /
+          expect 307 GET /dashboard
+          expect 307 GET /history/dev-000000000000
+          expect 307 GET /generate/final-config
+          expect 401 GET /api/history
+          expect 401 GET /api/settings
+          expect 401 POST /api/settings
+          expect 401 DELETE /api/tasks/dev-000000000000
+          expect 401 GET /api/settings/models
+          expect 401 GET /api/backend/status/dev-000000000000
+          expect 401 POST /api/backend/upload
+          expect 401 GET /api/m365/entra/generate/00000000-0000-0000-0000-000000000000
+          curl -s http://127.0.0.1:8080/api/auth/session | grep -qx '{}' || { echo "::error::Unexpected session response."; exit 1; }
+          # A signed-in user must get the pages of this build, and the server must not save copies that outlive it.
+          for page in / /dashboard /history /settings /generate/design-document /generate/final-config; do
+            [[ "$(curl -s -b "$cookie" "http://127.0.0.1:8080$page")" == *"$(cat .next/BUILD_ID)"* ]] \
+              || { echo "::error::$page is not the page of this build."; exit 1; }
+          done
+          [ ! -e .next/server/route-cache ] || { echo "::error::The server saves copies of pages. Keep isrFlushToDisk off in next.config.ts."; exit 1; }
+
+      - name: Keep the package for the deploy job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          app-name: ${{ env.AZURE_WEBAPP_NAME }}
-          slot-name: "Production"
+          name: azure-production-frontend
+          path: ${{ runner.temp }}/site.zip
+          if-no-files-found: error
+          # With the collectors' PowerShell runtime the package is much larger.
+          retention-days: ${{ vars.PROD_M365_HOSTED == '1' && 2 || 14 }}
+
+  deploy:
+    needs: [guard, source, test, build]
+    # Skipped unless every job above succeeded.
+    if: github.repository == 'Muhammad-Idzhans/design-document-converter' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.deploy)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: Production
+    permissions:
+      contents: read # to look up the newest commit on main
+    steps:
+      - name: Check that this is the newest commit on main
+        id: newest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Runs can start out of order and old runs can be re-run. Neither may replace a newer version.
+          newest=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+          [[ "$newest" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Could not read the newest commit on main."; exit 1; }
+          if [ "$newest" = "$GITHUB_SHA" ]; then
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Not deployed: main has moved on from ${GITHUB_SHA:0:7} to ${newest:0:7}. The newest commit's own run deploys it; if it has none, run this workflow with deploy ticked."
+          fi
+
+      - name: Get the package
+        if: steps.newest.outputs.current == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: azure-production-frontend
+
+      - name: Check the publish profile, the target and its settings
+        if: steps.newest.outputs.current == 'true'
+        shell: python3 -I {0}
+        env:
+          PUBLISH_PROFILE: ${{ secrets.AZURE_PUBLISH_PROFILE_DOCGEN_FRONTEND }}
+          M365_HOSTED: ${{ vars.PROD_M365_HOSTED }}
+        run: |
+          import base64, json, os, re, sys, urllib.error, urllib.request
+          import xml.etree.ElementTree as ET
+
+          name, host, scm = (os.environ[key] for key in ("WEBAPP_NAME", "WEBAPP_HOST", "SCM_HOST"))
+
+          def stop(message):
+              print(f"::error::{message}", flush=True)
+              sys.exit(1)
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  return None  # never send the credential to another address
+
+          def get(url, headers={}):
+              try:
+                  request = urllib.request.Request(url, headers=headers)
+                  with urllib.request.build_opener(NoRedirect).open(request, timeout=60) as response:
+                      return response.status, response.read().decode("utf-8", "replace")
+              except urllib.error.HTTPError as error:
+                  return error.code, error.read().decode("utf-8", "replace")
+              except OSError:
+                  return 0, ""
+
+          # 1. The profile must belong to the Production frontend. This runs before anything is sent.
+          text = os.environ["PUBLISH_PROFILE"].strip().lstrip("\ufeff")
+          if not text:
+              stop("Set the repository secret AZURE_PUBLISH_PROFILE_DOCGEN_FRONTEND to the publish profile of " + name)
+          try:
+              profiles = [dict(item.attrib) for item in ET.fromstring(text).iter("publishProfile")]
+          except ET.ParseError:
+              stop("AZURE_PUBLISH_PROFILE_DOCGEN_FRONTEND is not a complete publish profile file.")
+          for profile in profiles:
+              if profile.get("userPWD"):
+                  print("::add-mask::" + profile["userPWD"])
+          # The deploy action uses the first entry, so that one must be a deployment (SCM) entry.
+          if not profiles or profiles[0].get("publishUrl", "").lower() != f"{scm}:443":
+              stop(f"AZURE_PUBLISH_PROFILE_DOCGEN_FRONTEND does not start with the deployment address of {name}. Download it again from that app.")
+          for profile in profiles:
+              site = profile.get("destinationAppUrl", "").lower().rstrip("/").split("://")[-1]
+              user = profile.get("userName", "").split("\\")[-1]
+              address = profile.get("publishUrl", "").lower()
+              ftp = "FTP" in profile.get("publishMethod", "").upper()
+              if site != host or user != f"${name}" or not (ftp or address == f"{scm}:443"):
+                  stop(f"AZURE_PUBLISH_PROFILE_DOCGEN_FRONTEND contains an entry that is not for {name}.")
+          if not profiles[0].get("userPWD"):
+              stop("AZURE_PUBLISH_PROFILE_DOCGEN_FRONTEND has no password. Download it again.")
+
+          # 2. Ask the deployment site itself which app it is and how it is configured. Values are never printed.
+          login = base64.b64encode(f"${name}:{profiles[0]['userPWD']}".encode()).decode()
+          status, body = get(f"https://{scm}/api/settings", {"Authorization": "Basic " + login})
+          if status == 401:
+              stop("Azure rejected the publish profile. Download it again, and check that SCM Basic Auth is on.")
+          if status != 200:
+              stop(f"The deployment site did not answer (status {status}). Check that {name} is running and its SCM site is reachable.")
+          try:
+              settings = {key: str(value or "").strip() for key, value in json.loads(body).items()}
+          except (ValueError, AttributeError):
+              stop("The deployment site returned an unexpected answer.")
+          if settings.get("WEBSITE_SITE_NAME") != name or settings.get("WEBSITE_DEFAULT_HOSTNAME") != host:
+              stop("The deployment site belongs to another app.")
+          for key in ("NEXTAUTH_URL", "NEXTAUTH_SECRET", "ENFRASYS_APPLICATION_CLIENT_ID", "ENFRASYS_CLIENT_SECRET_VALUE",
+                      "ENFRASYS_DIRECTORY_TENANT_ID", "COSMOS_DB_URI", "COSMOS_DB_KEY", "ENTRA_RENDER_SECRET",
+                      "COSMOS_DB_SETTINGS_DOCUMENT_ID"):
+              if not settings.get(key):
+                  stop(f"App setting {key} is missing or empty.")
+          if settings["COSMOS_DB_SETTINGS_DOCUMENT_ID"].lower() in ("app-settings", "app-settings-test"):
+              stop("COSMOS_DB_SETTINGS_DOCUMENT_ID must name Production's own new document, not the old one or the one of Test.")
+          if settings["NEXTAUTH_URL"] != f"https://{host}":
+              stop(f"NEXTAUTH_URL must be exactly https://{host}")
+          for key, value in settings.items():
+              if key.upper() in ("DISABLE_AUTH", "NEXT_PUBLIC_DISABLE_AUTH") and value.lower() != "false":
+                  stop(f"App setting {key} may turn off sign-in. Remove it or set it to false.")
+              if key.upper() in ("SCM_DO_BUILD_DURING_DEPLOYMENT", "ENABLE_ORYX_BUILD") and value.lower() not in ("false", "0"):
+                  stop(f"Remove the app setting {key}: the package is already built.")
+
+          # Pages and server must agree: only one of them switched on would leave Microsoft 365 documents unusable.
+          switches = ("M365_HOSTED_COLLECTION", "M365_STAGE_C")
+          if os.environ["M365_HOSTED"] == "1":
+              for key in (*switches, "M365_ALLOWED_TENANTS"):
+                  if not settings.get(key) or key in switches and settings[key] != "1":
+                      stop(f"PROD_M365_HOSTED is 1, but the app setting {key} is not set. See Hosted Microsoft 365 collection in README.md.")
+              guid = r"[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
+              tenants = settings["M365_ALLOWED_TENANTS"]
+              if tenants != "*" and not all(re.fullmatch(guid, item.strip()) for item in tenants.split(",")):
+                  stop("M365_ALLOWED_TENANTS must be client tenant ids separated by commas, or * for every client tenant.")
+          elif any(settings.get(key) == "1" for key in switches):
+              stop("Set the repository variable PROD_M365_HOSTED to 1, or remove the app settings M365_HOSTED_COLLECTION and M365_STAGE_C.")
+
+          # 3. A stopped app answers 403 and says so. Before the first deployment a running app answers 503.
+          status, body = get(f"https://{host}/")
+          if status == 403 and "stopped" in body.lower():
+              stop(f"Start {name} first.")
+          print(f"The profile, address and settings match {name} (site status {status}).")
+
+      - name: Check that the Production backend accepts only trusted requests
+        if: steps.newest.outputs.current == 'true'
+        run: |
+          # This frontend works only with a backend that refuses requests without the shared secret (403). Any other answer
+          # means that the backend is an older one or has no secret yet. Deploy and configure the backend first.
+          status=$(curl -s -o /dev/null -m 60 --retry 5 --retry-delay 10 -w '%{http_code}' "https://$BACKEND_HOST/api/status/000000000000" || true)
+          [ "$status" = 403 ] || { echo "::error::The Production backend answered $status instead of 403. Deploy the current backend first."; exit 1; }
+
+      - name: Check that the Production backend runs the approved version
+        if: steps.newest.outputs.current == 'true'
+        env:
+          EXPECTED: ${{ needs.source.outputs.backend_version }}
+        run: |
+          # The job "source" has computed this version from the commit and checked that it is released.
+          running=$(curl -s -m 60 --retry 5 --retry-delay 10 "https://$BACKEND_HOST/api/health" | grep -oE '"version":"[^"]*"' | cut -d'"' -f4 || true)
+          if [ -z "$EXPECTED" ] || [ "$running" != "$EXPECTED" ]; then
+            echo "::error::The Production backend runs version ${running:-unknown}, not $EXPECTED. Switch the backend first, then re-run the failed job."; exit 1
+          fi
+
+      - name: Deploy to the Production frontend
+        if: steps.newest.outputs.current == 'true'
+        uses: azure/webapps-deploy@02a81bead70021f5284939794bcec79c271ab383 # v3
+        with:
+          # No slot-name: the default is the main site of this app.
+          app-name: ${{ env.WEBAPP_NAME }}
           publish-profile: ${{ secrets.AZURE_PUBLISH_PROFILE_DOCGEN_FRONTEND }}
-          package: nextjs-frontend/.next/standalone
+          package: site.zip
+          # Delete everything in /home/site/wwwroot that is not in the package. Otherwise files of earlier builds stay and
+          # can be served instead of the new ones. Never keep data or configuration in that folder.
+          clean: true
+
+      - name: Check the deployed site
+        if: steps.newest.outputs.current == 'true'
+        run: |
+          # Both the file name and the start page contain the build id, so an older build cannot answer for the new one.
+          # The start page is stored like the pages behind sign-in: if it is old, they are old too.
+          build=$(unzip -p site.zip .next/BUILD_ID)
+          new="/_next/static/$build/_buildManifest.js"
+          page=""
+          code() { curl -s -o /dev/null -m 20 -w '%{http_code}' "https://$WEBAPP_HOST$1" || true; }
+          for _ in $(seq 30); do
+            status=$(code "$new")
+            if [ "$status" = 403 ]; then
+              if curl -s -m 20 "https://$WEBAPP_HOST/" | grep -qi stopped; then
+                echo "::error::$WEBAPP_NAME is stopped."; exit 1
+              fi
+              echo "::warning::Access restrictions block this runner. Check the site from an allowed network."; exit 0
+            fi
+            if [[ "$(curl -s -m 20 "https://$WEBAPP_HOST/" || true)" == *"$build"* ]]; then page=new; else page=old; fi
+            if [ "$status" = 200 ] && [ "$page" = new ] && [ "$(code /api/history)" = 401 ]; then
+              echo "The new build is running, serves its own pages and requires sign-in."; exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::The new build did not start correctly (last status $status, start page: $page)."; exit 1

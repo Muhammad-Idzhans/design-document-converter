@@ -1,4 +1,5 @@
 "use client";
+import { fetchM365Task } from "@/lib/m365-stage-c";
 
 import { useEffect, useState, useRef, useCallback, useMemo } from "react";
 import { Button, Input, Modal, Spin, FloatButton, Typography, Alert, Space } from "antd";
@@ -14,7 +15,8 @@ import {
 } from "@ant-design/icons";
 import { useRouter, useParams, useSearchParams } from "next/navigation";
 import { renderAsync } from "docx-preview";
-import { resolveCost } from "@/lib/cost";
+import { costNote, resolveCost } from "@/lib/cost";
+import { partialGenerationNotice } from "@/lib/m365-overview-status";
 
 const { Text, Title } = Typography;
 
@@ -28,19 +30,25 @@ export default function ReviewView({ generatorType = "design-document", fromHist
   const params = useParams();
   const searchParams = useSearchParams();
   const taskId = params.taskId as string;
-  const isFromHistory = fromHistory || searchParams.get('from') === 'history';
+  const isEntra = taskId?.startsWith("entra-");
+  const isFromHistory = fromHistory || searchParams.get("from") === "history";
 
-  const basePath = fromHistory ? "/history" : `/generate/${generatorType}`;
+  const basePath = fromHistory ? "/history" : isEntra ? "/generate/final-config" : `/generate/${generatorType}`;
 
   const [docName, setDocName] = useState("Generated_Design_Document");
   const [taskRecord, setTaskRecord] = useState<any>(null);
   const [costMetrics, setCostMetrics] = useState<any>(null);
   const [fetchErrors, setFetchErrors] = useState<any[]>([]);
-  const [pricingSettings, setPricingSettings] = useState<any>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
   const [isClient, setIsClient] = useState(false);
   const [isDownloading, setIsDownloading] = useState(false);
+  const [isSavingEntra, setIsSavingEntra] = useState(false);
+  const [saveError, setSaveError] = useState("");
+  const fileName = isEntra && isFromHistory ? taskRecord?.generated_filename || "Entra_Final_Configuration" : docName;
+  // Microsoft 365: a document generated without a selected service is marked partially completed.
+  const partialNotice = isEntra ? partialGenerationNotice(taskRecord?.completeness, taskRecord?.service_failures,
+    taskRecord?.excluded_categories) : null;
 
   // NEW: State to hold the downloaded document before rendering
   const [docBlob, setDocBlob] = useState<Blob | null>(null);
@@ -52,31 +60,36 @@ export default function ReviewView({ generatorType = "design-document", fromHist
     setIsLoading(true);
     setLoadError("");
     setDocBlob(null);
+    if (isEntra) setTaskRecord(null);
 
     try {
-      const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
       // Fetch Cost Metrics (raw token/page counts from backend)
-      const statusRes = await fetch(`${API_BASE_URL}/api/status/${tid}`);
+      const entraUrl = `/api/m365/entra/tasks/${encodeURIComponent(tid)}`;
+      const statusRes = await (isEntra ? fetchM365Task(entraUrl) : fetch(`/api/backend/status/${tid}`));
+      if (isEntra && !statusRes.ok) {
+        const body = await statusRes.json().catch(() => null);
+        throw new Error(body?.detail || "The Entra task could not be loaded.");
+      }
       if (statusRes.ok) {
         const statusData = await statusRes.json();
         setTaskRecord(statusData);
+        if (isEntra && statusData.status !== "completed") {
+          throw new Error(statusData.status === "saving"
+            ? "This document has a pending save. Retry saving it to restore preview."
+            : statusData.error || "The Entra document is still being built.");
+        }
         if (statusData.cost_metrics) setCostMetrics(statusData.cost_metrics);
         if (statusData.generated_filename) setDocName(statusData.generated_filename);
         if (Array.isArray(statusData.fetch_errors)) setFetchErrors(statusData.fetch_errors);
       }
 
-      // Fetch user-configured pricing from settings (used as fallback for legacy records)
-      const settingsRes = await fetch('/api/settings');
-      if (settingsRes.ok) {
-        const settingsData = await settingsRes.json();
-        if (!settingsData.error) setPricingSettings(settingsData);
-      }
-
       // Fetch the actual DOCX file
-      const docxRes = await fetch(`${API_BASE_URL}/api/download/${tid}?filename=preview`);
+      const docxRes = await (isEntra ? fetchM365Task(entraUrl + "?document=true")
+        : fetch(`/api/backend/download/${tid}?filename=preview`));
       if (!docxRes.ok) {
-        throw new Error("Failed to fetch the DOCX file from the server.");
+        const body = isEntra ? await docxRes.json().catch(() => null) : null;
+        throw new Error(body?.detail || "Failed to fetch the DOCX file from the server.");
       }
 
       const blob = await docxRes.blob();
@@ -90,7 +103,7 @@ export default function ReviewView({ generatorType = "design-document", fromHist
       setLoadError(err.message || "Failed to load the document.");
       setIsLoading(false);
     }
-  }, []);
+  }, [isEntra]);
 
   // 2. NEW: This watches for the DOM to be ready. 
   // Once isLoading is false, the div is on the screen, and we safely render the document!
@@ -115,10 +128,26 @@ export default function ReviewView({ generatorType = "design-document", fromHist
     }
   }, [isLoading, loadError, docBlob]);
 
-  // Unified cost calculation: prefers locked cost_summary snapshot, falls back to settings
-  const computedCost = useMemo(() => {
-    return resolveCost(taskRecord, pricingSettings);
-  }, [taskRecord, pricingSettings]);
+  // The same cost as History and the Dashboard
+  const computedCost = useMemo(() => resolveCost(taskRecord), [taskRecord]);
+
+  const retryEntraSave = async () => {
+    if (!taskId) return;
+    setIsSavingEntra(true);
+    setSaveError("");
+    try {
+      const response = await fetchM365Task(`/api/m365/entra/tasks/${encodeURIComponent(taskId)}`, { method: "POST" });
+      const body = await response.json().catch(() => null);
+      if (!response.ok || body?.persistence !== "saved") {
+        throw new Error(body?.detail || "The document could not be saved. Try again.");
+      }
+      await fetchDocxData(taskId);
+    } catch (error) {
+      setSaveError(error instanceof Error ? error.message : "The document could not be saved.");
+    } finally {
+      setIsSavingEntra(false);
+    }
+  };
 
   const handleRetry = () => {
     if (!taskId) return;
@@ -129,7 +158,7 @@ export default function ReviewView({ generatorType = "design-document", fromHist
     setIsClient(true);
     const storedPreviewText = sessionStorage.getItem("documentPreview");
 
-    if (storedPreviewText && !isFromHistory) {
+    if (!isEntra && storedPreviewText && !isFromHistory) {
       try {
         const preview = JSON.parse(storedPreviewText);
         let rawName = preview.filename || "Generated_Design_Document";
@@ -150,31 +179,35 @@ export default function ReviewView({ generatorType = "design-document", fromHist
     } else {
       router.push(basePath);
     }
-  }, [router, fetchDocxData, taskId, basePath]);
+  }, [router, fetchDocxData, taskId, basePath, isEntra, isFromHistory]);
 
   const handleDownloadDocx = async () => {
     if (!taskId) return;
     setIsDownloading(true);
     try {
-      const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
-      const response = await fetch(`${API_BASE_URL}/api/download/${taskId}?filename=${encodeURIComponent(docName)}`);
+      const filename = encodeURIComponent(fileName);
+      const url = isEntra ? `/api/m365/entra/tasks/${encodeURIComponent(taskId)}?document=true&filename=${filename}`
+        : `/api/backend/download/${taskId}?filename=${filename}`;
+      const response = await (isEntra ? fetchM365Task(url) : fetch(url));
 
       if (!response.ok) {
-        throw new Error("Failed to download document");
+        const body = isEntra ? await response.json().catch(() => null) : null;
+        throw new Error(body?.detail || "Failed to download document");
       }
 
       const blob = await response.blob();
-      const url = window.URL.createObjectURL(blob);
+      const objectUrl = window.URL.createObjectURL(blob);
       const a = document.createElement("a");
-      a.href = url;
-      a.download = `${docName}.docx`;
+      a.href = objectUrl;
+      a.download = isEntra ? (fileName.trim().replace(/\.docx$/i, "") || "Entra_Final_Configuration") + ".docx"
+        : `${fileName}.docx`;
       document.body.appendChild(a);
       a.click();
       a.remove();
-      window.URL.revokeObjectURL(url);
+      window.URL.revokeObjectURL(objectUrl);
     } catch (error) {
       console.error("Download error:", error);
-      alert("Failed to download the document. Please try again.");
+      alert(isEntra && error instanceof Error ? error.message : "Failed to download the document. Please try again.");
     } finally {
       setIsDownloading(false);
     }
@@ -276,7 +309,7 @@ export default function ReviewView({ generatorType = "design-document", fromHist
             <Space.Compact block size="large">
               <Input
                 size="large"
-                value={docName}
+                value={fileName}
                 onChange={(e) => setDocName(e.target.value)}
                 disabled={isFromHistory}
                 suffix={!isFromHistory && <EditOutlined className="text-muted" />}
@@ -287,6 +320,8 @@ export default function ReviewView({ generatorType = "design-document", fromHist
               </Space.Addon>
             </Space.Compact>
           </div>
+
+          {partialNotice && <p className="small text-muted mb-4">{partialNotice}</p>}
 
           {/* Cost Metrics */}
           {computedCost && (
@@ -307,7 +342,13 @@ export default function ReviewView({ generatorType = "design-document", fromHist
               <Text type="secondary" className="d-block mt-1" style={{ fontSize: "12px" }}>
                 USD ${computedCost.costUsd.toFixed(4)} &bull; Rate: 1 USD = RM {computedCost.exchangeRate.toFixed(2)}
               </Text>
+              {(!computedCost.isLocked || computedCost.usedDefaultRates || computedCost.notIncluded.length > 0) && (
+                <Text type="secondary" className="d-block mt-1" style={{ fontSize: "12px" }}>{costNote(taskRecord)}</Text>
+              )}
             </div>
+          )}
+          {taskRecord && !computedCost && (
+            <p className="small text-muted mb-4">Generation cost unavailable. {costNote(taskRecord)}.</p>
           )}
 
           {/* 6.5: resources that could not be fetched from Azure (left out of the document) */}
@@ -342,7 +383,7 @@ export default function ReviewView({ generatorType = "design-document", fromHist
             block
             icon={<FileWordOutlined className="me-2 text-white" />}
             onClick={handleDownloadDocx}
-            disabled={isLoading || isDownloading}
+            disabled={isLoading || isDownloading || (isEntra && taskRecord?.status !== "completed")}
             loading={isDownloading}
             className="fw-medium text-white mb-3"
             style={{ height: "50px", backgroundColor: "#2b5aee" }}

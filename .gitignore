@@ -29,3 +29,29 @@ copy_cosmos.py
 
 scripts
 backups
+
+# --- Added with the Microsoft 365 release ---
+**/.env
+**/.env.local
+**/.env.*.local
+python-backend-*/.env*
+*.pem
+*.pfx
+*.p12
+*.pubxml
+*.key
+*.PublishSettings
+*.publishsettings
+*.log
+__pycache__/
+*.py[cod]
+outputs/
+tasks_db.json
+/tmp/
+docs/references/
+python-backend-dev/new.docx
+python-backend-playground/
+AGENTSRULE.md
+CODEX_HANDOVER.md
+FINAL_CONFIG_M365_PLAN.md
+TEST_OPEN_RISKS.md

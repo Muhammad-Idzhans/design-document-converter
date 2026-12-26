@@ -86,10 +86,9 @@ export default function UploadPage() {
                           formData.append("logo", selectedLogo);
                         }
 
-                        const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
                         // 1. Instant POST (Will not timeout on Vercel)
-                        const uploadRes = await fetch(`${API_BASE_URL}/api/upload`, {
+                        const uploadRes = await fetch(`/api/backend/upload`, {
                           method: "POST",
                           body: formData
                         });
@@ -105,7 +104,7 @@ export default function UploadPage() {
                         // 2. The Polling Loop! Check status every 3 seconds
                         const pollInterval = setInterval(async () => {
                           try {
-                            const statusRes = await fetch(`${API_BASE_URL}/api/status/${taskId}`);
+                            const statusRes = await fetch(`/api/backend/status/${taskId}`);
                             const statusData = await statusRes.json();
 
                             // Update button text to show backend progress!

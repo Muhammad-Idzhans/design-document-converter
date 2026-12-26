@@ -1,35 +1,42 @@
 "use client";
+import { fetchM365Task } from "@/lib/m365-stage-c";
 
 import React, { useState, useEffect, useMemo } from 'react';
 import { Table, Tag, Typography, Dropdown, MenuProps, message, Spin, Modal, Tooltip } from 'antd';
 import { EyeOutlined, DownloadOutlined, EllipsisOutlined, DeleteOutlined, ExclamationCircleOutlined } from '@ant-design/icons';
 import { useRouter } from 'next/navigation';
 import dayjs from 'dayjs';
-import { resolveCost } from '@/lib/cost';
+import { costNote, resolveCost } from '@/lib/cost';
+import { parseStoredTimestamp, storedTimestampMs } from '@/lib/timestamps';
+import { partialGenerationNotice } from '@/lib/m365-overview-status';
 
 const { Title, Text } = Typography;
 
 export default function HistoryPage() {
     const router = useRouter();
     const [tasks, setTasks] = useState<any[]>([]);
-    const [settings, setSettings] = useState<any>(null);
     const [loading, setLoading] = useState(true);
+    const [ownOnly, setOwnOnly] = useState(false);
+    const [hidden, setHidden] = useState(0);
 
     useEffect(() => {
         const fetchData = async () => {
             try {
-                const [historyRes, settingsRes] = await Promise.all([
-                    fetch('/api/history?active_only=true'),
-                    fetch('/api/settings')
+                const [history, entraHistory] = await Promise.allSettled([
+                    fetch('/api/history?active_only=true').then(res => res.json()),
+                    fetchM365Task('/api/m365/entra/tasks').then(res => res.ok ? res.json() : null),
                 ]);
 
-                const historyData = await historyRes.json();
-                const settingsData = await settingsRes.json();
-
-                if (historyData.data) {
-                    setTasks(historyData.data.filter((t: any) => !t.isDeleted));
-                }
-                if (settingsData && !settingsData.error) setSettings(settingsData);
+                const historyData = history.status === "fulfilled" ? history.value : null;
+                const entraData = entraHistory.status === "fulfilled" ? entraHistory.value : null;
+                const azureTasks = Array.isArray(historyData?.data) ? historyData.data : [];
+                const entraTasks = Array.isArray(entraData?.data) ? entraData.data : [];
+                setTasks([...azureTasks, ...entraTasks].filter(t => !t.isDeleted)
+                    .sort((a, b) => storedTimestampMs(b.createdAt) - storedTimestampMs(a.createdAt)));
+                setOwnOnly(historyData?.shared === false);
+                setHidden(historyData?.hidden || 0);
+                if (!historyData?.data) message.error("Failed to load existing document history.");
+                if (!entraData?.data) message.warning("Microsoft 365 history is unavailable.");
             } catch (error) {
                 console.error("Failed to fetch data:", error);
                 message.error("Failed to load history.");
@@ -42,24 +49,36 @@ export default function HistoryPage() {
     }, []);
 
     const handleDelete = (taskId: string) => {
+        const isEntra = taskId.startsWith("entra-");
         Modal.confirm({
             title: 'Are you sure you want to delete this document?',
             icon: <ExclamationCircleOutlined />,
-            content: 'This will permanently delete the document from cloud storage and remove it from your history list. Historical cost and generation metrics will be retained on the dashboard.',
+            content: isEntra
+                ? 'This removes the document and its generation record from your history. Storage backups may retain a copy under the retention policy.'
+                : 'This will permanently delete the document from cloud storage and remove it from your history list. Historical cost and generation metrics will be retained on the dashboard.',
             okText: 'Yes, delete it',
             okType: 'danger',
             cancelText: 'Cancel',
             onOk: async () => {
                 try {
-                    const response = await fetch(`/api/tasks/${taskId}`, { method: 'DELETE' });
+                    const id = encodeURIComponent(taskId);
+                    const endpoint = isEntra ? `/api/m365/entra/tasks/${id}` : `/api/tasks/${id}`;
+                    const response = await (isEntra ? fetchM365Task(endpoint, { method: 'DELETE' })
+                        : fetch(endpoint, { method: 'DELETE' }));
 
-                    if (!response.ok) throw new Error("Failed to delete task");
+                    if (!response.ok) {
+                        const body = await response.json().catch(() => null);
+                        if (isEntra && body?.detail === "Deletion is pending. Retry from Document History.") {
+                            setTasks(prev => prev.map(t => t.taskId === taskId ? { ...t, status: "deleting" } : t));
+                        }
+                        throw new Error(body?.detail || body?.details?.detail || "Failed to delete document");
+                    }
 
                     setTasks(prev => prev.filter(t => t.taskId !== taskId));
                     message.success('Document deleted successfully');
                 } catch (error) {
                     console.error("Delete error:", error);
-                    message.error('Failed to delete document');
+                    message.error(error instanceof Error ? error.message : 'Failed to delete document');
                 }
             }
         });
@@ -97,7 +116,7 @@ export default function HistoryPage() {
             key: 'document',
             render: (_: any, record: any) => {
                 const formattedName = record.generated_filename || "Generated_Design_Document";
-                const originalName = record.filename || "Generated_Design_Document";
+                const originalName = record.filename || (record.taskId?.startsWith("entra-") ? formattedName : "Generated_Design_Document");
 
                 return (
                     <div style={{ minWidth: 0, maxWidth: '300px' }}>
@@ -164,11 +183,12 @@ export default function HistoryPage() {
             key: 'date',
             width: 130,
             render: (text: string) => {
-                if (!text) return '-';
+                const created = parseStoredTimestamp(text);
+                if (!created) return '-';
                 return (
                     <div style={{ whiteSpace: 'nowrap' }}>
-                        <div className="fw-medium text-dark">{dayjs(text).format('D MMM YYYY')}</div>
-                        <Text type="secondary" style={{ fontSize: '12px' }}>{dayjs(text).format('h:mm A')}</Text>
+                        <div className="fw-medium text-dark">{dayjs(created).format('D MMM YYYY')}</div>
+                        <Text type="secondary" style={{ fontSize: '12px' }}>{dayjs(created).format('h:mm A')}</Text>
                     </div>
                 );
             },
@@ -178,20 +198,29 @@ export default function HistoryPage() {
             dataIndex: 'status',
             key: 'status',
             width: 110,
-            render: (status: string) => {
+            render: (status: string, record: { taskId?: string; completeness?: unknown; service_failures?: unknown; excluded_categories?: unknown }) => {
                 let color = 'default';
                 let text = status;
-                if (status === 'completed') {
+                // Microsoft 365: a document generated without a selected service is never shown as Completed.
+                const partial = record.taskId?.startsWith('entra-') && status === 'completed'
+                    ? partialGenerationNotice(record.completeness, record.service_failures, record.excluded_categories) : null;
+                if (partial) {
+                    color = 'warning';
+                    text = 'Partially completed';
+                } else if (status === 'completed') {
                     color = 'success';
                     text = 'Completed';
                 } else if (status === 'failed') {
                     color = 'error';
                     text = 'Failed';
+                } else if (status === 'saving' || status === 'deleting') {
+                    color = 'warning';
+                    text = status === 'saving' ? 'Save pending' : 'Deletion pending';
                 } else if (status === 'processing_upload') {
                     color = 'processing';
                     text = 'In review';
                 }
-                return (
+                const tag = (
                     <Tag
                         color={color}
                         style={{
@@ -205,6 +234,7 @@ export default function HistoryPage() {
                         {text}
                     </Tag>
                 );
+                return partial ? <Tooltip title={partial}>{tag}</Tooltip> : tag;
             },
         },
         {
@@ -213,16 +243,12 @@ export default function HistoryPage() {
             width: 140,
             align: 'right' as const,
             render: (_: any, record: any) => {
-                const cost = resolveCost(record, settings);
-                if (!cost) return '-';
+                const cost = resolveCost(record);
+                if (!cost) return <Tooltip title={costNote(record)}><span>{['completed', 'failed'].includes(record.status) ? 'Unavailable' : '-'}</span></Tooltip>;
 
                 return (
                     <Tooltip
-                        title={
-                            cost.isLocked
-                                ? `Rate locked at 1 USD = RM ${cost.exchangeRate.toFixed(2)}`
-                                : `Estimated using current rate: 1 USD = RM ${cost.exchangeRate.toFixed(2)}`
-                        }
+                        title={costNote(record)}
                     >
                         <div style={{ whiteSpace: 'nowrap', cursor: 'help' }}>
                             <Text className="fw-medium">
@@ -240,22 +266,35 @@ export default function HistoryPage() {
             title: '',
             key: 'action',
             render: (_: any, record: any) => {
+                const isEntra = record.taskId?.startsWith("entra-");
+                // Microsoft 365 documents do not have these fields: only their creator sees them.
+                const closed = record.can_open === false;
+                if (isEntra && record.status === "deleting") {
+                    return <button type="button" className="btn btn-link" onClick={() => handleDelete(record.taskId)}>
+                        Retry deletion
+                    </button>;
+                }
                 const items: MenuProps['items'] = [
                     {
                         key: 'view',
-                        label: 'View Document',
+                        label: isEntra && record.status === 'saving' ? 'Recover Save' : 'View Document',
+                        disabled: closed,
+                        title: closed ? 'Unfinished documents open only for their creator.' : undefined,
                         icon: <EyeOutlined />,
                         onClick: () => router.push(`/history/${record.taskId}`)
                     },
                     {
                         key: 'download',
                         label: 'Download Document',
+                        disabled: closed || (isEntra && record.status !== 'completed'),
                         icon: <DownloadOutlined />,
                         onClick: async () => {
                             try {
-                                const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
                                 const docName = record.generated_filename || "Generated_Design_Document";
-                                const response = await fetch(`${API_BASE_URL}/api/download/${record.taskId}?filename=${encodeURIComponent(docName)}`);
+                                const filename = encodeURIComponent(docName);
+                                const response = await (isEntra
+                                    ? fetchM365Task(`/api/m365/entra/tasks/${encodeURIComponent(record.taskId)}?document=true&filename=${filename}`)
+                                    : fetch(`/api/backend/download/${record.taskId}?filename=${filename}`));
 
                                 if (!response.ok) throw new Error("Download failed");
 
@@ -280,6 +319,8 @@ export default function HistoryPage() {
                     {
                         key: 'delete',
                         label: 'Delete Document',
+                        disabled: record.can_delete === false || (isEntra && record.status !== 'completed'),
+                        title: record.can_delete === false ? 'Only the recorded creator of this document can delete it.' : undefined,
                         icon: <DeleteOutlined />,
                         danger: true,
                         onClick: () => handleDelete(record.taskId || record.id)
@@ -307,6 +348,12 @@ export default function HistoryPage() {
                     <p className="text-muted mb-0">
                         View all past generated documents and their associated AI pricing.
                     </p>
+                    {ownOnly && <p className="text-muted small mb-0">
+                        Only your own documents are shown. Enfrasys staff: sign out and sign in again to see the shared history.
+                    </p>}
+                    {hidden > 0 && <p className="text-muted small mb-0">
+                        {hidden} older {hidden === 1 ? "document is" : "documents are"} kept but not shown, because the creator or the environment was not recorded.
+                    </p>}
                 </div>
 
                 <div className="bg-white rounded shadow-sm border p-4">

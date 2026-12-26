@@ -1,0 +1,32 @@
+{
+  "environments": {
+    "dev": {"name": "dev", "prefix": "dev-", "container": "synthetic-dev"},
+    "production": {"name": "production", "prefix": "", "container": "synthetic-prod"}
+  },
+  "cases": [
+    {"note": "new Test document", "id": "dev-abcdef012345", "record": {"environment": "dev", "storage": {"container": "synthetic-dev"}}, "dev": "here", "production": "elsewhere"},
+    {"note": "Test document that is still running", "id": "dev-abcdef012345", "record": {"environment": "dev"}, "dev": "here", "production": "elsewhere"},
+    {"note": "older Test document", "id": "dev-abcdef012345", "record": {"storage": {"container": "synthetic-dev"}}, "dev": "here", "production": "elsewhere"},
+    {"note": "Test document without storage details", "id": "dev-abcdef012345", "record": {}, "dev": "here", "production": "elsewhere"},
+    {"note": "new Production document", "id": "abcdef012345", "record": {"environment": "production", "storage": {"container": "synthetic-prod"}}, "dev": "elsewhere", "production": "here"},
+    {"note": "Production document that failed before it was stored", "id": "abcdef012345", "record": {"environment": "production"}, "dev": "elsewhere", "production": "here"},
+    {"note": "older Production document", "id": "abcdef012345", "record": {"storage": {"container": "synthetic-prod"}}, "dev": "elsewhere", "production": "here"},
+    {"note": "older Production document with a UUID", "id": "0b6e2f1c-3a4d-4e5f-8a9b-c0d1e2f30415", "record": {"storage": {"container": "synthetic-prod", "uploaded": true}}, "dev": "elsewhere", "production": "here"},
+    {"note": "UUID whose first group looks like a prefix", "id": "abcdefab-cdef-4abc-8abc-abcdefabcdef", "record": {"storage": {"container": "synthetic-prod"}}, "dev": "elsewhere", "production": "here"},
+    {"note": "Test document with a UUID", "id": "dev-0b6e2f1c-3a4d-4e5f-8a9b-c0d1e2f30415", "record": {"storage": {"container": "synthetic-dev"}}, "dev": "here", "production": "elsewhere"},
+    {"note": "no prefix and nothing else recorded", "id": "abcdef012345", "record": {}, "dev": "elsewhere", "production": "unproven"},
+    {"note": "no prefix, empty values", "id": "abcdef012345", "record": {"environment": null, "storage": {"container": ""}}, "dev": "elsewhere", "production": "unproven"},
+    {"note": "no prefix, storage is not an object", "id": "abcdef012345", "record": {"storage": "synthetic-prod"}, "dev": "elsewhere", "production": "unproven"},
+    {"note": "no prefix, stored in the Test container", "id": "abcdef012345", "record": {"storage": {"container": "synthetic-dev"}}, "dev": "elsewhere", "production": "unproven"},
+    {"note": "no prefix, unknown container", "id": "abcdef012345", "record": {"storage": {"container": "an-older-name"}}, "dev": "elsewhere", "production": "unproven"},
+    {"note": "no prefix, container of the wrong type", "id": "abcdef012345", "record": {"storage": {"container": ["synthetic-prod"]}}, "dev": "elsewhere", "production": "unproven"},
+    {"note": "no prefix, but recorded as Test", "id": "abcdef012345", "record": {"environment": "dev", "storage": {"container": "synthetic-prod"}}, "dev": "elsewhere", "production": "elsewhere"},
+    {"note": "Test prefix, stored in the Production container", "id": "dev-abcdef012345", "record": {"storage": {"container": "synthetic-prod"}}, "dev": "unproven", "production": "elsewhere"},
+    {"note": "Test prefix, unknown container", "id": "dev-abcdef012345", "record": {"storage": {"container": "an-older-name"}}, "dev": "unproven", "production": "elsewhere"},
+    {"note": "Test prefix, but recorded as Production", "id": "dev-abcdef012345", "record": {"environment": "production", "storage": {"container": "synthetic-dev"}}, "dev": "elsewhere", "production": "elsewhere"},
+    {"note": "recorded environment of the wrong type", "id": "dev-abcdef012345", "record": {"environment": ["dev"], "storage": {"container": "synthetic-dev"}}, "dev": "unproven", "production": "elsewhere"},
+    {"note": "another prefix", "id": "test-abcdef012345", "record": {"storage": {"container": "synthetic-dev"}}, "dev": "elsewhere", "production": "elsewhere"},
+    {"note": "prefix that only sounds right", "id": "prod-abcdef012345", "record": {"storage": {"container": "synthetic-prod"}}, "dev": "elsewhere", "production": "elsewhere"},
+    {"note": "not an id", "id": "../abcdef012345", "record": {"environment": "production", "storage": {"container": "synthetic-prod"}}, "dev": "elsewhere", "production": "elsewhere"}
+  ]
+}

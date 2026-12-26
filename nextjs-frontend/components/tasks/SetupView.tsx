@@ -51,7 +51,6 @@ export default function SetupView({ generatorType }: SetupViewProps) {
         }, {})
       };
 
-      const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
       
       const fetchOptions: RequestInit = { method: "POST" };
       if (Object.keys(payload.updated_notes).length > 0) {
@@ -59,8 +58,9 @@ export default function SetupView({ generatorType }: SetupViewProps) {
         fetchOptions.body = JSON.stringify(payload);
       }
 
-      const res = await fetch(`${API_BASE_URL}/api/process/${taskId}`, fetchOptions);
-      if (!res.ok) throw new Error("Failed to start processing");
+      const res = await fetch(`/api/backend/process/${taskId}`, fetchOptions);
+      // 409: it was already started, so show its progress
+      if (!res.ok && res.status !== 409) throw new Error("Failed to start processing");
       
       // Navigate to processing step using the generator-specific path
       router.push(`${basePath}/tasks/${taskId}/processing`);
@@ -146,7 +146,7 @@ export default function SetupView({ generatorType }: SetupViewProps) {
               >
                 {slide.thumbnail_url ? (
                    <img 
-                     src={`${process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000"}${slide.thumbnail_url}`} 
+                     src={`/api/backend${slide.thumbnail_url.replace(/^\/api/, "")}`} 
                      alt={`Slide ${slide.slide_number}`} 
                      style={{ width: "100%", height: "100%", objectFit: "cover", objectPosition: "top center" }} 
                    />
@@ -196,7 +196,7 @@ export default function SetupView({ generatorType }: SetupViewProps) {
             <div className="bg-light rounded d-flex align-items-center justify-content-center border overflow-hidden" style={{ height: "400px", marginBottom: "20px" }}>
               {selectedSlide.thumbnail_url ? (
                    <img 
-                     src={`${process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000"}${selectedSlide.thumbnail_url}`} 
+                     src={`/api/backend${selectedSlide.thumbnail_url.replace(/^\/api/, "")}`} 
                      alt={`Slide ${selectedSlide.slide_number}`} 
                      style={{ width: "100%", height: "100%", objectFit: "contain" }} 
                    />

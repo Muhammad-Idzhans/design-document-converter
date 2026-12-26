@@ -1,14 +1,21 @@
-#For Testing Deployment:
-```
-cd python-backend-test
-docker build --no-cache -t <docker-username>/enfrasys-doc-gen:test .
-docker push idzhans01/enfrasys-doc-gen:test
-```
+# Docker images
 
+Images are built, tested and published only from the Test project (its publish script). Do not build or push from this repository.
 
-# For Production Deployment:
-```
-cd python-backend-prod
-docker build --no-cache -t <docker-username>/enfrasys-doc-gen:latest .
-docker push idzhans01/enfrasys-doc-gen:latest
-```
+- Docker Hub has two tags: "test" for Azure Test, "latest" for Production.
+- "latest" is given to the exact image that was validated on Azure Test, by its digest and only after written release approval. It is not built again.
+- Nobody builds an image from python-backend-prod. It is the source copy of the validated image.
+- Azure may load "latest" at any restart, so it is moved only inside the release window.
+
+Give the validated image to Production, then check that the same digest is printed:
+
+docker buildx imagetools create --prefer-index=false -t idzhans01/enfrasys-doc-gen:latest idzhans01/enfrasys-doc-gen@sha256:<digest>
+docker buildx imagetools inspect idzhans01/enfrasys-doc-gen:latest --format "{{.Manifest.Digest}}"
+
+# Frontend
+
+A push or merge to main deploys Production automatically, through the GitHub workflow "Deploy frontend to Azure Production"
+(.github/workflows/main_design-document-converter.yml). It stops without changing the site if a check fails, if the backend
+version is not released in the workflow, or if the Production backend does not run that version yet. Switch the backend first.
+
+Order of a release and rollback: README.md, Deployment Guide.
