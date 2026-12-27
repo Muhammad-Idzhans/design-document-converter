@@ -355,16 +355,20 @@ def entra_storage(*, preflight=False):
     return metadata, blobs
 
 
-def owned_record(metadata, task_id, owner):
+def stored_record(metadata, task_id):
     try:
         record = metadata.read_item(item=task_id, partition_key=task_id)
     except CosmosResourceNotFoundError:
         return None
-    if (record.get("owner") != owner or record.get("documentType") != ENTRA_DOCUMENT_TYPE
-            or record.get("id") != task_id or record.get("taskId") != task_id
-            or not in_this_environment(task_id, record)):
+    if (record.get("documentType") != ENTRA_DOCUMENT_TYPE or record.get("id") != task_id
+            or record.get("taskId") != task_id or not in_this_environment(task_id, record)):
         return None
     return record
+
+
+def owned_record(metadata, task_id, owner):
+    record = stored_record(metadata, task_id)
+    return record if record is not None and record.get("owner") == owner else None
 
 
 def discard_pending(metadata, task_id, owner):
@@ -946,6 +950,9 @@ def temporary_task(task_id, owner, binding=None):
 def get_entra_task(task_id: str, request: Request, response: Response, owner: str = Depends(require_owner),
                    document: bool = False, filename: str = "Entra_Final_Configuration"):
     binding = verified_binding(request)
+    # History is shared: a saved document opens for everyone the application proxy asks for. Everything else stays with the
+    # creator and the verified connection it was made with; deleting has the same exception (delete_entra_task).
+    shared = request.headers.get("x-shared-history") == "1"
     task = temporary_task(task_id, owner, binding)
     if task is not None and task.status != "completed":
         if document:
@@ -957,8 +964,9 @@ def get_entra_task(task_id: str, request: Request, response: Response, owner: st
         return result
     try:
         metadata, blobs = entra_storage()
-        record = owned_record(metadata, task_id, owner)
-        if (record is None or not task_binding_matches(record, binding)
+        record = stored_record(metadata, task_id)
+        if (record is None or not (shared and record["state"] == "saved")
+                and (record.get("owner") != owner or not task_binding_matches(record, binding))
                 or record["state"] == "deleting" or (record["state"] == "pending" and task is None)):
             raise HTTPException(404, MISSING_TASK, headers=NO_CACHE)
         if record["state"] == "saved":
@@ -1023,14 +1031,18 @@ def retry_entra_save(task_id: str, request: Request, response: Response, owner: 
 @router.delete("/tasks/{task_id}", dependencies=[Depends(require_renderer_caller)])
 def delete_entra_task(task_id: str, request: Request, response: Response, owner: str = Depends(require_owner)):
     binding = verified_binding(request)
+    shared = request.headers.get("x-shared-history") == "1"
     task = temporary_task(task_id, owner, binding)
     if task is not None and task.status != "completed":
         raise HTTPException(409, "The document is still being processed.", headers=NO_CACHE)
     deleting = False
     try:
         metadata, blobs = entra_storage()
-        record = owned_record(metadata, task_id, owner)
-        if record is None or not task_binding_matches(record, binding) or record["state"] not in {"saved", "saving", "deleting"}:
+        record = stored_record(metadata, task_id)
+        # History is shared: everyone the application proxy asks for may delete a saved document or finish its deletion.
+        if (record is None or not (shared and record["state"] in {"saved", "deleting"})
+                and (record.get("owner") != owner or not task_binding_matches(record, binding))
+                or record["state"] not in {"saved", "saving", "deleting"}):
             raise HTTPException(404, MISSING_TASK, headers=NO_CACHE)
         # Only delete completed uploads or interrupted deletions. A save can still own a saving record.
         if record["state"] == "saving":

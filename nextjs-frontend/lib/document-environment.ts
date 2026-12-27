@@ -25,6 +25,13 @@ export async function documentEnvironment(signal: AbortSignal): Promise<Document
   }
 }
 
+/** The same question for a Microsoft 365 record, by the backend's rule: records from before the environment was written are Test's. */
+export function m365RecordHere(here: DocumentEnvironment, record: { environment?: unknown; storage?: unknown }): boolean {
+  const environment = record.environment ?? null, storage = record.storage;
+  const container = (storage && typeof storage === "object" ? Reflect.get(storage, "container") : null) ?? "";
+  return (environment === null ? here.name === "dev" : environment === here.name) && (container === "" || container === here.container);
+}
+
 /**
  * "here": the stored facts show that the Design Document or Azure Resources record belongs to this environment.
  * "unproven": its id could belong here, but the facts are missing or contradict each other. Nothing is guessed.

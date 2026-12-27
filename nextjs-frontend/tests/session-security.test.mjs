@@ -44,19 +44,17 @@ async function auth(action, { token, cookie, method = "GET", body = {} } = {}) {
   return { body: response.body, set, session: set[0]?.value ? await decode({ token: set[0].value, secret: SECRET }) : null };
 }
 
-const GUEST = { sub: "guest-a", name: "Guest", email: "guest@example.invalid", member: false, oid: "guest-oid", accessToken: "arm-token",
+const GUEST = { sub: "guest-a", name: "Guest", email: "guest@example.invalid", accessToken: "arm-token",
   clientConnectionSession: "private-binding" };
 
-test("a browser cannot make itself another user or a member by updating its session", async () => {
-  const forged = { sub: "user-b", member: true, oid: "named-reader", accessToken: "forged", clientConnectionSession: "forged", user: { name: "Other" } };
+test("a browser cannot make itself another user by updating its session", async () => {
+  const forged = { sub: "user-b", accessToken: "forged", clientConnectionSession: "forged", user: { name: "Other" } };
   const { body, session } = await auth("session", { token: GUEST, method: "POST", body: { data: forged, ...forged } });
   assert.equal(session.sub, "guest-a");
-  assert.equal(session.member, false);
-  assert.equal(session.oid, "guest-oid");
   assert.equal(session.accessToken, "arm-token");
   assert.equal(session.clientConnectionSession, "private-binding");
   assert.equal(body.user.name, "Guest");
-  assert.doesNotMatch(JSON.stringify(body), /private-binding|guest-a|guest-oid/); // the binding and the user ids stay on the server
+  assert.doesNotMatch(JSON.stringify(body), /private-binding|guest-a/); // the binding and the user ids stay on the server
 });
 
 test("invalid and expired sessions give no user, and signing out clears the cookie", async () => {
@@ -79,7 +77,7 @@ test("invalid and expired sessions give no user, and signing out clears the cook
 
 test("a failing database or backend is reported without its internal message", async () => {
   const fail = () => { throw new Error("internal host name"); };
-  const stubs = { "@/lib/api-auth": { changeRefusal: async () => null, sessionRefusal: async () => null, sessionOwner: async () => "user-a" },
+  const stubs = { "@/lib/api-auth": { pageRefusal: () => null, requestOwner: async () => ({ owner: "user-a", signedIn: true }) },
     "@/lib/document-environment": { documentEnvironment: async () => ({ name: "dev", prefix: "dev-", container: "synthetic" }) },
     "@azure/cosmos": { CosmosClient: class { database() { return { container: () => ({ items: { query: fail } }) }; } } } };
   const env = { COSMOS_DB_URI: "https://cosmos.invalid", COSMOS_DB_KEY: "synthetic", ENTRA_RENDER_SECRET: "s".repeat(32) };
@@ -96,7 +94,7 @@ test("a failing database or backend is reported without its internal message", a
 test("History keeps a document that could not be deleted, and says so", async () => {
   const detail = "The document could not be deleted completely. Try again.", taskId = "dev-abcdef012345";
   const route = run("../app/api/tasks/[taskId]/route.ts", { env: { ENTRA_RENDER_SECRET: "s".repeat(32) },
-    stubs: { "@/lib/api-auth": { changeRefusal: async () => null, sessionOwner: async () => "user-a" } },
+    stubs: { "@/lib/api-auth": { pageRefusal: () => null, requestOwner: async () => ({ owner: "user-a", signedIn: true }) } },
     fetch: async () => Response.json({ detail }, { status: 503 }) });
   const remove = () => route.DELETE(new Request(ORIGIN, { method: "DELETE" }), { params: Promise.resolve({ taskId }) });
   assert.equal((await remove()).status, 503);
@@ -115,6 +113,29 @@ test("History keeps a document that could not be deleted, and says so", async ()
   await dialog.onOk();
   assert.deepEqual(shown, [["error", detail]]);
   assert.equal(rows.length, 1);
+});
+
+test("History asks before it deletes, names the document and removes only the selected one", async () => {
+  const page = fs.readFileSync(new URL("../app/(authenticated)/history/page.tsx", import.meta.url), "utf8").replaceAll("\r\n", "\n");
+  const source = page.slice(page.indexOf("const handleDelete ="), page.indexOf("// Column definitions"));
+  const M365 = "entra-" + "a".repeat(32), OTHER_M365 = "entra-" + "b".repeat(32), all = ["dev-abcdef012345", "dev-bbbbbbbbbbbb", M365, OTHER_M365];
+  for (const [taskId, url] of [["dev-abcdef012345", "/api/tasks/dev-abcdef012345"], [M365, "/api/m365/entra/tasks/" + M365]]) {
+    const sent = [], texts = [];
+    let dialog, rows = all.map(id => ({ taskId: id }));
+    const send = async (path, init) => { sent.push([init.method, path]); return Response.json({ status: "deleted" }); };
+    const handleDelete = vm.runInNewContext(ts.transpileModule(source + "\nhandleDelete;", { compilerOptions: {
+      target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.React } }).outputText, { Error, encodeURIComponent, console: { error() {} },
+      React: { createElement: (_type, _props, ...children) => { texts.push(...children); return null; } }, ExclamationCircleOutlined: null,
+      Modal: { confirm: value => { dialog = value; } }, message: { error: assert.fail, success() {} },
+      fetch: send, fetchM365Task: send, setTasks: change => { rows = change(rows); } });
+    handleDelete(taskId, "Client_Design");
+    assert.deepEqual([sent.length, rows.length], [0, 4], "nothing happens before the confirmation");
+    assert.ok(texts.includes("Client_Design") && texts.some(text => /for everyone/.test(text)));
+    assert.deepEqual([dialog.okText, dialog.cancelText, dialog.onCancel], ["Yes, delete it", "Cancel", undefined]);
+    await dialog.onOk();
+    assert.deepEqual(sent, [["DELETE", url]]);
+    assert.deepEqual(Array.from(rows, row => row.taskId), all.filter(id => id !== taskId));
+  }
 });
 
 test("no configured document name can make the real Cosmos DB client write Production's settings", async () => {
@@ -142,7 +163,7 @@ test("no configured document name can make the real Cosmos DB client write Produ
     for (const id of [undefined, "", " ", "app-settings", " app-settings ", "app-settings\n", "app-settings/", "/app-settings",
       "app-settings?x", "app-settings#x", "x/../app-settings", "%61pp-settings", "app%2Dsettings", "App-Settings", "app-settings-test"]) {
       requests.length = 0;
-      const route = run("../app/api/settings/route.ts", { stubs: { "@/lib/api-auth": { changeRefusal: async () => null, sessionRefusal: async () => null } },
+      const route = run("../app/api/settings/route.ts", { stubs: { "@/lib/api-auth": { pageRefusal: () => null, signInRefusal: async () => null, requestOwner: async () => ({ owner: "user-a", signedIn: true }) } },
         env: { COSMOS_DB_URI: `http://127.0.0.1:${server.address().port}`, COSMOS_DB_KEY: "c3ludGhldGlj", ...(id !== undefined && { COSMOS_DB_SETTINGS_DOCUMENT_ID: id }) } });
       const { status } = await route.POST(new Request(ORIGIN + "/api/settings", { method: "POST", body: JSON.stringify({ exchangeRate: 9 }) }));
       const writes = requests.filter(({ method }) => method !== "GET");

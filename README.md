@@ -254,7 +254,9 @@ The platform separates backend workloads into three environments:
 
 **Test and Production are separate.** A document belongs to the environment that created it, also when a database is shared: `ENV_PREFIX` marks the documents of Development and Test and stays unset in Production, and each environment has its own storage container. Set `AZURE_BLOB_CONTAINER_NAME` in every environment. Each environment also has its own sign-in session secret, shared backend secret, settings document and certificate.
 
-**Older documents without a recorded creator** stay stored, but are closed. Members named by object id in the frontend setting `LEGACY_DOCUMENT_READERS` can open the finished ones; without this setting nobody can. Guests never can, and nobody can delete them.
+**Generation History is shared.** Everyone who can reach the site sees the same list and can open, download and delete the finished documents in it, without signing in. Failed generations are listed too and can be deleted. Creators and client tenants are never sent to the browser. A record without a creator stays that way; none is made up. The application does not limit who can reach the site: use the access restrictions of the Web App (Networking).
+
+An old failed generation that records neither its environment nor its storage is listed only; it cannot be opened or deleted. A record whose facts contradict each other is counted, not shown.
 
 ### 1. Docker Images
 
@@ -320,7 +322,7 @@ Create or configure an **Azure App Service (Linux Web App)** with the following 
 **A push or merge to `main` deploys the Production frontend automatically**, through the GitHub workflow **Deploy frontend to Azure Production** (`.github/workflows/main_design-document-converter.yml`). Before anything reaches Azure it checks that:
 
 - the source is the one validated on Azure Test (`release-source.txt`), and its backend version is released in the workflow's own list;
-- the tests, the type check and the build pass, and the built site requires sign-in;
+- the tests, the type check and the build pass, and the built site requires sign-in for Azure Resources, Microsoft 365 and saving Settings;
 - the publish profile and the App Service settings belong to Production;
 - the Production backend already runs the released version and accepts only requests from the frontend.
 
@@ -345,7 +347,8 @@ Runtime settings are in the App Service. Values starting with `NEXT_PUBLIC_` are
 ## 🖱️ User & Feature Guide
 
 ### 1. Authentication & Navigation
-- Access the platform via your browser. When Microsoft Entra ID authentication is enabled, click **"Sign in with Microsoft"** to authenticate using your corporate credentials.
+- Access the platform via your browser. The Dashboard, Generation History, Settings (reading) and the Design Document need no sign-in.
+- Sign in with Microsoft to generate an Azure Resources or Microsoft 365 document and to save Settings.
 - Use the collapsible left navigation sidebar to access:
   - **Dashboard:** Overall operational metrics, financial spending, and analytics.
   - **Generate -> Design Document:** Slide deck to Word document converter.
@@ -376,11 +379,11 @@ Runtime settings are in the App Service. Values starting with `NEXT_PUBLIC_` are
 - Use the row action menu (⋯) to:
   - **View Document:** Open the interactive review page for past documents.
   - **Download Document:** Directly download the `.docx` artifact from Azure Blob Storage.
-  - **Delete Document:** Soft-deletes the record in Cosmos DB (`isDeleted: true`) and purges the blob from storage to optimize storage costs while keeping dashboard analytics intact.
+  - **Delete Document:** Asks for confirmation, then removes this one document for everyone. A Design Document or Azure Resources document loses its files and keeps its record (`isDeleted: true`) for the Dashboard; a Microsoft 365 document loses its file and its record. The application cannot undo it and does not record who did it.
 
 ### 6. Pricing & Currency Settings
 - Access `/settings` to adjust per-token pricing for Vision models, Foundry LLM agents, Content Understanding page rates, and the USD-to-MYR currency conversion rate.
-- Changes are saved immediately to Cosmos DB and govern subsequent generation tasks.
+- Changes are saved immediately to Cosmos DB and govern subsequent generation tasks. Saving needs a Microsoft sign-in.
 
 ---
 

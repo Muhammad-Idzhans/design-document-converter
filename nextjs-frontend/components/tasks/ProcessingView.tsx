@@ -35,7 +35,9 @@ export default function ProcessingView({ generatorType, pendingCollection = fals
   const [entraAiStatus, setEntraAiStatus] = useState("");
   // Microsoft 365: a document generated without a selected service is never shown as fully successful.
   const [partialNotice, setPartialNotice] = useState<string | null>(null);
-  const notFoundRef = useRef(0);
+  // The task did not fail: its status could not be read. The document may still be completed.
+  const [statusLost, setStatusLost] = useState(false);
+  const missedRef = useRef(0);
 
   // const designDocumentSteps = [
   //   "Extracting Content & Images",
@@ -109,6 +111,16 @@ export default function ProcessingView({ generatorType, pendingCollection = fals
 
     const controller = new AbortController();
     let pollingEntra = false;
+    // One missed status check says nothing about the document. Only after about 30 seconds without an answer does the page
+    // stop waiting. A check only reads: repeating it never generates anything.
+    const missed = (reason: string) => {
+      missedRef.current += 1;
+      if (missedRef.current < 6) return;
+      setErrorMessage(`${reason} Your document may still be completed. Check Generation History before you generate it again.`);
+      setStatusLost(true);
+      setHasError(true);
+      clearInterval(pollInterval);
+    };
     const poll = async () => {
       if (isEntra && pollingEntra) return;
       pollingEntra = isEntra;
@@ -120,15 +132,18 @@ export default function ProcessingView({ generatorType, pendingCollection = fals
           if (isEntra) {
             const body = await res.json().catch(() => null);
             if (controller.signal.aborted) return;
-            setErrorMessage(body?.detail || "The Entra task status could not be loaded.");
+            const reason = body?.detail || "The Entra task status could not be loaded.";
+            // 404 also follows when the client tenant connection could not be confirmed for this one request.
+            if (res.status === 404 || res.status >= 500) return missed(reason);
+            setErrorMessage(reason);
             setHasError(true);
             clearInterval(pollInterval);
             return;
           }
           // 6.4: stop polling if the task keeps returning 404 (about 30 seconds)
           if (res.status === 404) {
-            notFoundRef.current += 1;
-            if (notFoundRef.current >= 6) {
+            missedRef.current += 1;
+            if (missedRef.current >= 6) {
               setHasError(true);
               setErrorMessage("This task could not be found. It may have been deleted or the server was restarted.");
               clearInterval(pollInterval);
@@ -136,9 +151,8 @@ export default function ProcessingView({ generatorType, pendingCollection = fals
           }
           return;
         }
-        notFoundRef.current = 0;
-
         const data = await res.json();
+        missedRef.current = 0;
         if (controller.signal.aborted) return;
 
         // 6.3: drive the stepper from the backend's real progress
@@ -170,9 +184,7 @@ export default function ProcessingView({ generatorType, pendingCollection = fals
       } catch (err) {
         if (controller.signal.aborted) return;
         if (isEntra) {
-          setErrorMessage("The Entra task service could not be reached. Reload to check the task again.");
-          setHasError(true);
-          clearInterval(pollInterval);
+          missed("The Entra task service could not be reached.");
         } else {
           console.warn("Polling error:", err);
         }
@@ -289,17 +301,17 @@ export default function ProcessingView({ generatorType, pendingCollection = fals
             <div className="mb-4 text-danger">
               <div style={{ fontSize: "64px", lineHeight: 1, marginBottom: "16px" }}>⚠️</div>
             </div>
-            <h3 className="fw-bold text-dark mb-2">Processing Failed</h3>
+            <h3 className="fw-bold text-dark mb-2">{statusLost ? "Status Unavailable" : "Processing Failed"}</h3>
             {isEntra && <p className="text-muted mb-2">{stepsLabels[currentStep]}</p>}
             <p className="text-muted mb-5">{pendingError || errorMessage}</p>
             <Button
               type="primary"
               danger
               size="large"
-              onClick={() => pendingCollection ? onPendingBack?.() : router.push(basePath)}
+              onClick={() => statusLost ? router.push("/history") : pendingCollection ? onPendingBack?.() : router.push(basePath)}
               style={{ borderRadius: "8px", padding: "0 30px" }}
             >
-              {generatorType === "final-config" ? "Back to Final Config" : "Return to Upload"}
+              {statusLost ? "Open Generation History" : generatorType === "final-config" ? "Back to Final Config" : "Return to Upload"}
             </Button>
           </div>
         )}

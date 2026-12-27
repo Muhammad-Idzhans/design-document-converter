@@ -6,19 +6,8 @@ const clientId = process.env.ENFRASYS_APPLICATION_CLIENT_ID;
 const clientSecret = process.env.ENFRASYS_CLIENT_SECRET_VALUE;
 const tenantId = process.env.ENFRASYS_DIRECTORY_TENANT_ID;
 
-/**
- * True only for an account of the Enfrasys directory itself. A guest signs in to the same directory, but Microsoft names the
- * guest's own identity provider in "idp"; for a member the claim is absent or names this directory.
- */
-function isMember(profile: object): boolean {
-  const claim = (name: string): unknown => Reflect.get(profile, name);
-  const tid = claim("tid"), idp = claim("idp"), acct = claim("acct");
-  if (typeof tid !== "string" || !tid || (acct !== undefined && Number(acct) !== 0)) return false;
-  return idp === undefined || (typeof idp === "string" && (idp === claim("iss") || idp === `https://sts.windows.net/${tid}/`));
-}
-
 const providers = [];
-// Without a tenant, Microsoft would accept accounts of any organization, and signing in is what opens the shared History.
+// Without a tenant, Microsoft would accept accounts of any organization.
 if (clientId && clientSecret && tenantId) {
   providers.push(
     AzureADProvider({
@@ -53,9 +42,6 @@ const handler = NextAuth({
   callbacks: {
     async jwt({ token, profile, account }) {
       if (profile) {
-        token.member = isMember(profile);
-        // The user's fixed object id in the directory. It is only compared with LEGACY_DOCUMENT_READERS.
-        token.oid = Reflect.get(profile, "oid");
         token.name = profile.name;
         // Azure AD sends email as "preferred_username", not "email"
         const preferredUsername: unknown = Reflect.get(profile, "preferred_username");

@@ -175,7 +175,7 @@ def task_dir_for(task_id: str) -> Path:
 
 
 def shared_history(x_shared_history: str = Header("")) -> bool:
-    """Whether the frontend, which verifies the session, says that this user belongs to the Enfrasys directory (not a guest)."""
+    """Whether the frontend makes this request for the shared Generation History."""
     return x_shared_history == "1"
 
 
@@ -184,19 +184,26 @@ def legacy_reader(x_legacy_documents: str = Header("")) -> bool:
     return x_legacy_documents == "1"
 
 
+def generation_ended(task: dict) -> bool:
+    """Whether History lists the task: it is finished or failed. One that is still being made is only for its creator."""
+    return task.get("status") in ("completed", "failed")
+
+
 def accessible_task(task_id: str, owner: str, shared: bool = False, change: bool = False, legacy: bool = False) -> dict:
     """The task, when this signed-in user may use it in this way.
 
     A document of another environment, or one whose environment is not proven, is not found: Test and Production share the
-    task database. History is shared: with shared=True a completed document opens for any member. Everything else is for the
-    person who created the task.
+    task database. History is shared: with shared=True a completed document opens for everyone, and a deletion
+    (change=True) of a finished or failed one needs no creator. Everything else is for the person who created the task.
 
-    Documents from before creators were recorded open only for a member whom an administrator named (legacy=True), only when
-    finished, and nobody can change or delete them. No creator is ever assumed or written."""
+    Documents from before creators were recorded open only with legacy=True and only when finished. No creator is ever
+    assumed or written."""
     task_dir_for(task_id)
     task = get_task(task_id)
     if not task or not in_this_environment(task_id, task):
         raise HTTPException(status_code=404, detail="Task not found")
+    if change and shared and generation_ended(task):
+        return task
     creator = task.get("owner")
     if creator is None or creator == "":
         if change:
@@ -357,7 +364,7 @@ async def download_doc(task_id: str, filename: str = "preview", owner: str = Dep
 
 
 @app.delete("/api/tasks/{task_id}")
-async def delete_task_endpoint(task_id: str, owner: str = Depends(require_owner)):
+async def delete_task_endpoint(task_id: str, owner: str = Depends(require_owner), shared: bool = Depends(shared_history)):
     task_dir = task_dir_for(task_id)
     results = {"cosmos_soft_deleted": False, "blob_deleted_count": 0, "local_deleted": False}
     now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -375,9 +382,9 @@ async def delete_task_endpoint(task_id: str, owner: str = Depends(require_owner)
         except Exception as e:
             if getattr(e, "status_code", None) != 404:  # an unfinished task has no record yet
                 raise not_deleted("Reading the record", e) from None
-    accessible_task(task_id, owner, change=True)
-    if item is not None and (is_entra_task(task_id, item) or item.get("owner") != owner
-                             or not in_this_environment(task_id, item)):
+    accessible_task(task_id, owner, shared=shared, change=True)
+    if item is not None and (is_entra_task(task_id, item) or not in_this_environment(task_id, item)
+                             or (item.get("owner") != owner and not (shared and generation_ended(item)))):
         raise HTTPException(status_code=404, detail="Task not found")
 
     # 2. Delete from Azure Blob Storage: only this task's files, in the container of this environment (checked above)

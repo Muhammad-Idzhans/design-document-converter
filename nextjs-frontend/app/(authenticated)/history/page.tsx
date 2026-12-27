@@ -9,6 +9,7 @@ import dayjs from 'dayjs';
 import { costNote, resolveCost } from '@/lib/cost';
 import { parseStoredTimestamp, storedTimestampMs } from '@/lib/timestamps';
 import { partialGenerationNotice } from '@/lib/m365-overview-status';
+import { mergeHistory } from '@/lib/merge-history';
 
 const { Title, Text } = Typography;
 
@@ -16,7 +17,6 @@ export default function HistoryPage() {
     const router = useRouter();
     const [tasks, setTasks] = useState<any[]>([]);
     const [loading, setLoading] = useState(true);
-    const [ownOnly, setOwnOnly] = useState(false);
     const [hidden, setHidden] = useState(0);
 
     useEffect(() => {
@@ -31,12 +31,11 @@ export default function HistoryPage() {
                 const entraData = entraHistory.status === "fulfilled" ? entraHistory.value : null;
                 const azureTasks = Array.isArray(historyData?.data) ? historyData.data : [];
                 const entraTasks = Array.isArray(entraData?.data) ? entraData.data : [];
-                setTasks([...azureTasks, ...entraTasks].filter(t => !t.isDeleted)
+                setTasks(mergeHistory(azureTasks, entraTasks).filter(t => !t.isDeleted)
                     .sort((a, b) => storedTimestampMs(b.createdAt) - storedTimestampMs(a.createdAt)));
-                setOwnOnly(historyData?.shared === false);
                 setHidden(historyData?.hidden || 0);
                 if (!historyData?.data) message.error("Failed to load existing document history.");
-                if (!entraData?.data) message.warning("Microsoft 365 history is unavailable.");
+                if (!entraData?.data && historyData?.signedIn !== false) message.warning("Your own Microsoft 365 documents could not be loaded.");
             } catch (error) {
                 console.error("Failed to fetch data:", error);
                 message.error("Failed to load history.");
@@ -48,14 +47,17 @@ export default function HistoryPage() {
         fetchData();
     }, []);
 
-    const handleDelete = (taskId: string) => {
+    const handleDelete = (taskId: string, name?: string) => {
         const isEntra = taskId.startsWith("entra-");
         Modal.confirm({
             title: 'Are you sure you want to delete this document?',
             icon: <ExclamationCircleOutlined />,
-            content: isEntra
-                ? 'This removes the document and its generation record from your history. Storage backups may retain a copy under the retention policy.'
-                : 'This will permanently delete the document from cloud storage and remove it from your history list. Historical cost and generation metrics will be retained on the dashboard.',
+            content: <>
+                {name && <p className="fw-medium" style={{ overflowWrap: 'anywhere' }}>{name}</p>}
+                {isEntra
+                    ? 'This removes the document and its generation record from Generation History for everyone. Storage backups may retain a copy under the retention policy.'
+                    : 'This will permanently delete the document from cloud storage and remove it from Generation History for everyone. Historical cost and generation metrics will be retained on the dashboard.'}
+            </>,
             okText: 'Yes, delete it',
             okType: 'danger',
             cancelText: 'Cancel',
@@ -267,10 +269,10 @@ export default function HistoryPage() {
             key: 'action',
             render: (_: any, record: any) => {
                 const isEntra = record.taskId?.startsWith("entra-");
-                // Microsoft 365 documents do not have these fields: only their creator sees them.
+                // The user's own Microsoft 365 documents do not have these fields.
                 const closed = record.can_open === false;
                 if (isEntra && record.status === "deleting") {
-                    return <button type="button" className="btn btn-link" onClick={() => handleDelete(record.taskId)}>
+                    return <button type="button" className="btn btn-link" onClick={() => handleDelete(record.taskId, record.generated_filename)}>
                         Retry deletion
                     </button>;
                 }
@@ -279,7 +281,7 @@ export default function HistoryPage() {
                         key: 'view',
                         label: isEntra && record.status === 'saving' ? 'Recover Save' : 'View Document',
                         disabled: closed,
-                        title: closed ? 'Unfinished documents open only for their creator.' : undefined,
+                        title: closed ? 'There is no finished document to open.' : undefined,
                         icon: <EyeOutlined />,
                         onClick: () => router.push(`/history/${record.taskId}`)
                     },
@@ -320,10 +322,10 @@ export default function HistoryPage() {
                         key: 'delete',
                         label: 'Delete Document',
                         disabled: record.can_delete === false || (isEntra && record.status !== 'completed'),
-                        title: record.can_delete === false ? 'Only the recorded creator of this document can delete it.' : undefined,
+                        title: record.can_delete === false ? 'This entry has no recorded environment, so it cannot be deleted.' : undefined,
                         icon: <DeleteOutlined />,
                         danger: true,
-                        onClick: () => handleDelete(record.taskId || record.id)
+                        onClick: () => handleDelete(record.taskId || record.id, record.generated_filename || record.filename)
                     }
                 ];
 
@@ -348,11 +350,8 @@ export default function HistoryPage() {
                     <p className="text-muted mb-0">
                         View all past generated documents and their associated AI pricing.
                     </p>
-                    {ownOnly && <p className="text-muted small mb-0">
-                        Only your own documents are shown. Enfrasys staff: sign out and sign in again to see the shared history.
-                    </p>}
                     {hidden > 0 && <p className="text-muted small mb-0">
-                        {hidden} older {hidden === 1 ? "document is" : "documents are"} kept but not shown, because the creator or the environment was not recorded.
+                        {hidden} older {hidden === 1 ? "document is" : "documents are"} kept but not shown, because the environment is not recorded clearly.
                     </p>}
                 </div>
 

@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import type { NextRequest } from 'next/server';
-import { changeRefusal, sessionOwner } from '@/lib/api-auth';
+import { pageRefusal, requestOwner } from '@/lib/api-auth';
 
 export const dynamic = 'force-dynamic';
 
@@ -8,18 +8,19 @@ export async function DELETE(
     request: NextRequest,
     context: { params: Promise<{ taskId: string }> }
 ) {
-    const refusal = await changeRefusal(request);
+    const refusal = pageRefusal(request);
     if (refusal) return refusal;
 
     const { taskId } = await context.params;
-    // The backend checks the owner. Microsoft 365 documents have their own route. A plain identifier cannot redirect this
+    // History is shared: everyone may delete a finished or failed document in it. The backend checks the environment and gives
+    // an unfinished one only to its owner. Microsoft 365 documents have their own route. A plain identifier cannot redirect this
     // call to another backend path.
     if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(taskId) || taskId.toLowerCase().startsWith("entra-")) {
         return NextResponse.json({ error: "Task not found" }, { status: 404 });
     }
-    const owner = await sessionOwner(request);
+    const { owner } = await requestOwner(request);
     const secret = process.env.ENTRA_RENDER_SECRET;
-    if (!owner || !secret || secret.length < 32) {
+    if (!secret || secret.length < 32) {
         return NextResponse.json({ error: "Deleting documents is not configured." }, { status: 503 });
     }
     const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
@@ -27,7 +28,7 @@ export async function DELETE(
     try {
         const response = await fetch(`${API_BASE_URL}/api/tasks/${taskId}`, {
             method: 'DELETE',
-            headers: { Authorization: "Bearer " + secret, "X-Entra-Owner": encodeURIComponent(owner) },
+            headers: { Authorization: "Bearer " + secret, "X-Entra-Owner": encodeURIComponent(owner), "X-Shared-History": "1" },
         });
 
         if (!response.ok) {

@@ -183,6 +183,7 @@ export default function SettingsPage() {
     const [source, setSource] = useState<string>("");
     const [loadFailed, setLoadFailed] = useState(false);
     const [readOnly, setReadOnly] = useState(false);
+    const [signedOut, setSignedOut] = useState(false);
     const [configuration, setConfiguration] = useState<ModelConfiguration | null>(null);
     const [configurationFailed, setConfigurationFailed] = useState(false);
     const savedValues = useRef<Record<string, unknown>>(DEFAULT_VALUES);
@@ -209,7 +210,8 @@ export default function SettingsPage() {
                 if (data.error) throw new Error(data.error);
                 applySaved(data);
                 setSource(data.source || "");
-                setReadOnly(data.canSave === false);
+                setReadOnly(data.canSave === false || data.signedIn === false);
+                setSignedOut(data.canSave !== false && data.signedIn === false);
             })
             .catch(err => {
                 // Saving now could replace the stored values with defaults, so it stays disabled.
@@ -273,6 +275,7 @@ export default function SettingsPage() {
     const serviceModels = Object.entries(service?.models ?? {});
 
     const notice = loadFailed ? "The saved settings could not be loaded. Reload the page before making changes."
+        : signedOut ? "Sign in to change these settings."
         : readOnly ? "These settings are shared with Production, so they are read-only here."
         : source === "shared" ? "These are the shared settings. Saving creates separate settings for this environment."
         : source === "defaults" ? "No settings are saved yet. These are the default values."

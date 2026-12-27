@@ -477,7 +477,7 @@ class GenerateEndpoint(unittest.TestCase):
                                               else ((name, "1") for name in headers)))]}, receive, send))
         return sent[0]["status"], json.loads(sent[-1]["body"] or b"{}")
 
-    def read_task(self, path="", binding=None, owner="operator", query=b"", method="GET"):
+    def read_task(self, path="", binding=None, owner="operator", query=b"", method="GET", shared=False):
         sent = []
 
         async def receive():
@@ -489,6 +489,8 @@ class GenerateEndpoint(unittest.TestCase):
         headers = [(b"authorization", f"Bearer {SECRET}".encode()), (b"x-entra-owner", owner.encode())]
         if binding is not None:
             headers.append((b"x-m365-verified-binding", json.dumps(binding).encode()))
+        if shared:
+            headers.append((b"x-shared-history", b"1"))
         asyncio.run(self.app({"type": "http", "http_version": "1.1", "method": method, "scheme": "http",
                               "path": f"/api/m365/entra/tasks{path}", "root_path": "", "query_string": query,
                               "headers": headers}, receive, send))
@@ -835,7 +837,11 @@ class RendererRuntime(unittest.TestCase):
                                             ("no binding", "operator", None)):
                     with self.subTest(method=method, caller=label):
                         self.assertEqual(self.read_task(path, proof, owner=owner, method=method)[0], 404)
-            self.assertEqual(self.read_task(path, binding, method="DELETE")[0], 200)
+                        # Shared History opens the saved document for each of them.
+                        if method == "GET":
+                            self.assertEqual(self.read_task(path, proof, owner=owner, shared=True)[0], 200)
+            # It also lets each of them delete it, without the connection it was made with.
+            self.assertEqual(self.read_task(path, None, owner="visitor", method="DELETE", shared=True)[0], 200)
             self.assertEqual(self.read_task(path, binding, query=b"document=true")[0], 404)
 
     def test_enabling_linux_rendering_keeps_every_other_check(self):

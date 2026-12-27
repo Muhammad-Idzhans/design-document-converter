@@ -43,6 +43,7 @@ from chat_request import (
 from doc_styles import (
     convert_pptx_to_pdf,
     _pandoc_md_to_raw_docx,
+    require_pptx,
     _apply_header_footer,
     _fix_tables,
     _fix_typography_and_captions,
@@ -65,6 +66,7 @@ def process_initial_upload(task_id: str, file_path: str, logo_path: Optional[str
             "progress": 20
         })
 
+        require_pptx(file_path)
         # This is the slow part that was causing Vercel to timeout
         generate_slide_thumbnails(file_path, task_dir)
 
@@ -1394,7 +1396,7 @@ def _build_front_matter_and_toc(doc, first_p, client_name, project_title):
 # Master DOCX Builder (Design Document)
 # =============================================================================
 
-def convert_md_to_docx(md_path, docx_path, document_title, project_title, client_name, client_logo_path=None):
+def convert_md_to_docx(md_path, docx_path, document_title, project_title, client_name, client_logo_path=None, images=()):
     """Master function: Markdown → DOCX with full Enfrasys formatting.
     
     Pipeline:
@@ -1408,7 +1410,7 @@ def convert_md_to_docx(md_path, docx_path, document_title, project_title, client
         from docx import Document
 
         # Phase 1: Pandoc conversion
-        _pandoc_md_to_raw_docx(str(md_path), str(docx_path))
+        _pandoc_md_to_raw_docx(str(md_path), str(docx_path), images)
 
         # Phase 2: Load and post-process
         doc = Document(str(docx_path))
@@ -1574,7 +1576,10 @@ def background_processing(task_id: str):
         project_title = toc.get("project_title", "Project").strip()
         doc_title = f"{client_name} {project_title}" if client_name else project_title
 
-        convert_md_to_docx(md_file, docx_path, doc_title, project_title, client_name, logo_path)
+        images = [image["filename"] for slide in merged.get("slides", []) for image in slide.get("images", []) if image.get("filename")]
+        convert_md_to_docx(md_file, docx_path, doc_title, project_title, client_name, logo_path, images)
+        if not docx_path.is_file():
+            raise RuntimeError("The Word document could not be built.")
 
         # Final Cost Metrics (record content understanding pages)
         final_task = get_task(task_id)

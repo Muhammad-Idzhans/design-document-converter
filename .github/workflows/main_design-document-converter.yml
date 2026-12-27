@@ -164,7 +164,7 @@ jobs:
           BACKEND_VERSION: ${{ steps.validated.outputs.version }}
           # Backend versions released for Production, separated by spaces. Add one only in a reviewed pull request, after
           # the written release approval of the Production owner.
-          APPROVED_VERSIONS: "ef25e047232f"
+          APPROVED_VERSIONS: "1ee7157686e6"
           # Never released, whatever the list above says. The reasons are in the private release notes.
           REFUSED_VERSIONS: "285d57d1031d"
         run: |
@@ -311,21 +311,30 @@ jobs:
             echo "$2 $3: $status"
             [ "$status" = "$1" ] || { echo "::error::$2 $3 returned $status, expected $1."; exit 1; }
           }
-          expect 200 GET /
-          expect 307 GET /dashboard
-          expect 307 GET /history/dev-000000000000
+          # Open to everyone: the start page leads to the Design Document.
+          expect 307 GET /
+          expect 200 GET /generate/design-document
+          expect 200 GET /dashboard
+          expect 200 GET /history/dev-000000000000
+          expect 200 GET /settings
+          # These answers mean "no database" and "no backend" here, and not "sign in".
+          expect 500 GET /api/history
+          expect 500 GET /api/settings
+          expect 503 GET /api/settings/models
+          expect 503 GET /api/backend/status/dev-000000000000
+          expect 503 POST /api/backend/upload
+          expect 503 DELETE /api/tasks/dev-000000000000
+          # Azure, Microsoft 365 and saving Settings need a signed-in user.
+          expect 200 GET "/?callbackUrl=%2Fgenerate%2Ffinal-config"
           expect 307 GET /generate/final-config
-          expect 401 GET /api/history
-          expect 401 GET /api/settings
+          expect 307 GET /generate/final-config/tasks/dev-000000000000/processing
           expect 401 POST /api/settings
-          expect 401 DELETE /api/tasks/dev-000000000000
-          expect 401 GET /api/settings/models
-          expect 401 GET /api/backend/status/dev-000000000000
-          expect 401 POST /api/backend/upload
+          expect 401 GET /api/backend/azure/subscriptions
+          expect 401 POST /api/backend/final-config/generate
           expect 401 GET /api/m365/entra/generate/00000000-0000-0000-0000-000000000000
           curl -s http://127.0.0.1:8080/api/auth/session | grep -qx '{}' || { echo "::error::Unexpected session response."; exit 1; }
           # A signed-in user must get the pages of this build, and the server must not save copies that outlive it.
-          for page in / /dashboard /history /settings /generate/design-document /generate/final-config; do
+          for page in "/?callbackUrl=%2F" /dashboard /history /settings /generate/design-document /generate/final-config; do
             [[ "$(curl -s -b "$cookie" "http://127.0.0.1:8080$page")" == *"$(cat .next/BUILD_ID)"* ]] \
               || { echo "::error::$page is not the page of this build."; exit 1; }
           done
@@ -505,8 +514,8 @@ jobs:
       - name: Check the deployed site
         if: steps.newest.outputs.current == 'true'
         run: |
-          # Both the file name and the start page contain the build id, so an older build cannot answer for the new one.
-          # The start page is stored like the pages behind sign-in: if it is old, they are old too.
+          # Both the file name and the Dashboard page contain the build id, so an older build cannot answer for the new one.
+          # The Dashboard is stored like the other pages: if it is old, they are old too.
           build=$(unzip -p site.zip .next/BUILD_ID)
           new="/_next/static/$build/_buildManifest.js"
           page=""
@@ -519,10 +528,10 @@ jobs:
               fi
               echo "::warning::Access restrictions block this runner. Check the site from an allowed network."; exit 0
             fi
-            if [[ "$(curl -s -m 20 "https://$WEBAPP_HOST/" || true)" == *"$build"* ]]; then page=new; else page=old; fi
-            if [ "$status" = 200 ] && [ "$page" = new ] && [ "$(code /api/history)" = 401 ]; then
-              echo "The new build is running, serves its own pages and requires sign-in."; exit 0
+            if [[ "$(curl -s -m 20 "https://$WEBAPP_HOST/dashboard" || true)" == *"$build"* ]]; then page=new; else page=old; fi
+            if [ "$status" = 200 ] && [ "$page" = new ] && [ "$(code /api/backend/azure/subscriptions)" = 401 ]; then
+              echo "The new build is running, serves its own pages and requires sign-in for Azure."; exit 0
             fi
             sleep 10
           done
-          echo "::error::The new build did not start correctly (last status $status, start page: $page)."; exit 1
+          echo "::error::The new build did not start correctly (last status $status, Dashboard page: $page)."; exit 1

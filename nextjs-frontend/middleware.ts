@@ -20,19 +20,20 @@ export default function middleware(req: NextRequest, event: NextFetchEvent) {
     return NextResponse.next();
   }
   if (req.nextUrl.pathname === "/") {
-    return NextResponse.next();
+    // "/" is only the sign-in page: NextAuth sends people here with one of these. Everyone else starts at the Design Document.
+    const { searchParams } = req.nextUrl;
+    return searchParams.has("callbackUrl") || searchParams.has("error")
+      ? NextResponse.next() : NextResponse.redirect(new URL("/generate/design-document", req.url));
   }
   return (authMiddleware as any)(req, event);
 }
 
 export const config = {
-  // Match root and all protected routes
+  // The start page, and the only pages that need a sign-in: generating Azure and Microsoft 365 documents. The other pages are
+  // open to everyone. The API routes check for themselves.
   matcher: [
     "/",
-    "/dashboard",
-    "/generate/:path*",
-    "/history/:path*",
-    "/settings",
+    "/generate/final-config/:path*",
   ],
 };
 

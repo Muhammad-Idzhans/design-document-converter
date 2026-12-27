@@ -46,4 +46,6 @@ EXPOSE 8000
 
 # Start FastAPI using Uvicorn
 # IMPORTANT: If your Python file is named main.py instead of app.py, change "app:app" to "main:app"
-CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
+# Keep idle connections longer than Azure's limit of about 230 seconds, so that Azure's proxy never reuses one that is closing.
+# Uvicorn's own limit of 5 seconds equals the interval of the status checks: some of them got error 502.
+CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1", "--timeout-keep-alive", "240"]

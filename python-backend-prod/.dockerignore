@@ -11,6 +11,7 @@
 !chat_request.py
 !model_pricing.json
 !doc_styles.py
+!doc_allow.lua
 !design_doc_agents.py
 !final_config_agents.py
 !final_config_docx.py

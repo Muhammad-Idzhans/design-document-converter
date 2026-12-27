@@ -1,12 +1,12 @@
 import type { NextRequest } from "next/server";
-import { sessionRefusal } from "@/lib/api-auth";
+import { pageRefusal } from "@/lib/api-auth";
 
 export const dynamic = "force-dynamic";
 const headers = { "Cache-Control": "no-store" };
 
 /** The models and prices the backend really uses, for the Settings page. Read-only. */
 export async function GET(request: NextRequest) {
-  const refusal = await sessionRefusal(request);
+  const refusal = pageRefusal(request);
   if (refusal) return refusal;
   const secret = process.env.ENTRA_RENDER_SECRET;
   if (secret && secret.length >= 32) {
