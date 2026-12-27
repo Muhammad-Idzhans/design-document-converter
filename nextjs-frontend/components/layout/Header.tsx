@@ -2,15 +2,15 @@
 
 import { FileTextOutlined, UserOutlined, LogoutOutlined, ExclamationCircleOutlined } from "@ant-design/icons";
 import { useRouter } from "next/navigation";
-import { Dropdown, Avatar, Modal } from "antd";
+import { Dropdown, Avatar, Button, Modal } from "antd";
 import type { MenuProps } from "antd";
-import { useSession, signOut } from "next-auth/react";
+import { useSession, signIn, signOut } from "next-auth/react";
 
 const isAuthDisabled = process.env.NEXT_PUBLIC_DISABLE_AUTH === "true";
 
 export default function Header() {
     const router = useRouter();
-    const { data: session } = useSession();
+    const { data: session, status } = useSession();
 
     // Dynamically retrieve user info from Microsoft Entra ID session
     const userName = session?.user?.name || "Loading...";
@@ -113,6 +113,11 @@ export default function Header() {
                     Enfrasys Document Generator
                 </span>
             </div>
+
+            {/* Optional: only Final Configuration, saving Settings and saving a Microsoft 365 document again need it */}
+            {!isAuthDisabled && status === "unauthenticated" && (
+                <Button icon={<UserOutlined />} onClick={() => signIn("azure-ad")}>Sign in</Button>
+            )}
 
             {/* User Profile Dropdown (Only rendered when auth is active and user is signed in) */}
             {!isAuthDisabled && session?.user && (

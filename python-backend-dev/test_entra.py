@@ -376,7 +376,7 @@ class ExchangeContract(unittest.TestCase):
 
 
 async def request(app, method, path, form=None, authorization=None, owner=None, query=b"", verified_exchange=False,
-                  verified_defender=False, public_dns=False, author=None):
+                  verified_defender=False, public_dns=False, author=None, extra=()):
     sent = []
     body = b""
     headers = []
@@ -400,6 +400,7 @@ async def request(app, method, path, form=None, authorization=None, owner=None, 
         headers.append((b"x-m365-verified-defender", b"1"))
     if public_dns:
         headers.append((b"x-m365-public-dns", b"1"))
+    headers += extra
 
     async def receive():
         return {"type": "http.request", "body": body, "more_body": False}
@@ -980,9 +981,9 @@ class EntraIntegration(unittest.TestCase):
         }))
         return status, body
 
-    def read(self, task_id, owner="operator", query=b"", authorization="Bearer " + SECRET, method="GET"):
+    def read(self, task_id, owner="operator", query=b"", authorization="Bearer " + SECRET, method="GET", headers=()):
         path = "tasks/" + task_id if task_id else "tasks"
-        return asyncio.run(request(self.app, method, path, authorization=authorization, owner=owner, query=query))
+        return asyncio.run(request(self.app, method, path, authorization=authorization, owner=owner, query=query, extra=headers))
 
     def test_direct_renderer_request_requires_server_credential(self):
         for authorization in (None, "Bearer graph-token"):
@@ -2753,6 +2754,72 @@ function Get-EXOMailbox {
         self.assertEqual(self.read("", authorization=None)[0], 403)
         self.assertEqual(self.read(task_id, owner="other-user", method="DELETE")[:2], missing[:2])
 
+    def test_everyone_reads_a_saved_document_when_the_proxy_shares_history(self):
+        row = {"category": "defaults", "result": {"status": "captured", "data": {"enabled": True}}}
+        task_id = json.loads(self.export(["defaults"], [row])[1])["task_id"]
+        record, files = self.metadata.items[task_id, task_id], dict(self.blobs.files)
+        before = json.dumps(record, sort_keys=True, default=str)
+        missing = self.read("entra-" + "0" * 32)[:2]
+        shared = [(b"x-shared-history", b"1")]
+        own = self.read(task_id, query=b"document=true")[:2]
+        for owner in ("other-user", "visitor"):
+            self.assertEqual(self.read(task_id, owner, b"document=true", headers=shared)[:2], own)
+            status, body = self.read(task_id, owner, headers=shared)[:2]
+            self.assertEqual((status, json.loads(body)["status"]), (200, "completed"))
+            self.assertNotRegex(body.decode(), "operator|tenantId|owner|blobPath|snapshotAuthorization")
+            self.assertEqual(self.read(task_id, owner, method="POST", headers=shared)[:2], missing)
+            self.assertEqual(self.read(task_id, owner, method="DELETE")[:2], missing)  # without the proxy's mark
+            self.assertEqual(json.loads(self.read("", owner=owner, headers=shared)[1]), {"data": []})
+            self.assertEqual(self.read(task_id, owner, authorization=None, headers=shared)[0], 403)
+        self.assertEqual(self.read(task_id, None, headers=shared)[0], 403)
+        for query in (b"", b"document=true"):
+            for name, value in (("state", "pending"), ("state", "saving"), ("state", "deleting"), ("environment", "dev"),
+                                ("storage", {"container": "another"}), ("documentType", "Design Document")):
+                with self.subTest(name=name, value=value, query=query), patch.dict(record, {name: value}):
+                    self.assertEqual(self.read(task_id, "other-user", query, headers=shared)[:2], missing)
+        # While it is being made, a document exists only for its creator.
+        entra_api._tasks[task_id] = entra_api.EntraTask("operator", entra_api.time.monotonic() + 60, status="processing")
+        self.assertEqual(self.read(task_id, "other-user", headers=shared)[:2], missing)
+        entra_api._tasks.clear()
+        self.assertEqual((json.dumps(record, sort_keys=True, default=str), self.blobs.files), (before, files))
+
+    def test_everyone_deletes_a_saved_document_when_the_proxy_shares_history_and_only_that_one(self):
+        row = {"category": "defaults", "result": {"status": "captured", "data": {"enabled": True}}}
+        target, kept = (json.loads(self.export(["defaults"], [row])[1])["task_id"] for _ in range(2))
+        shared = [(b"x-shared-history", b"1")]
+        missing = self.read("entra-" + "0" * 32)[:2]
+        record = self.metadata.items[target, target]
+
+        def remove(owner="visitor", headers=shared, **kwargs):
+            return self.read(target, owner, method="DELETE", headers=headers, **kwargs)
+
+        def stored():
+            return json.dumps([self.metadata.items[key] for key in sorted(self.metadata.items)], sort_keys=True, default=str)
+
+        before, files = stored(), dict(self.blobs.files)
+        self.assertEqual(remove(authorization=None)[0], 403)
+        self.assertEqual(remove(None)[0], 403)
+        self.assertEqual(remove(headers=[(b"x-shared-history", b"true")])[:2], missing)
+        for name, value in (("state", "pending"), ("state", "saving"), ("environment", "dev"),
+                            ("storage", {"container": "another"}), ("documentType", "Design Document")):
+            with self.subTest(name=name, value=value), patch.dict(record, {name: value}):
+                self.assertEqual(remove()[:2], missing)
+        entra_api._tasks[target] = entra_api.EntraTask("operator", entra_api.time.monotonic() + 60, status="processing")
+        self.assertEqual(remove()[:2], missing)  # still being made
+        entra_api._tasks.clear()
+        self.assertEqual((stored(), self.blobs.files), (before, files))
+
+        # An interrupted deletion can be finished by somebody else.
+        self.blobs.fail_delete = True
+        self.assertEqual(remove()[0], 503)
+        self.assertEqual(self.metadata.items[target, target]["state"], "deleting")
+        self.blobs.fail_delete = False
+        self.assertEqual(remove("other-user")[0], 200)
+        self.assertEqual(list(self.metadata.items), [(kept, kept)])
+        self.assertEqual(self.blobs.files, {path: data for path, data in files.items() if target not in path})
+        self.assertEqual(self.read(kept, "visitor", b"document=true", headers=shared)[0], 200)
+        self.assertEqual(remove()[:2], missing)
+
     def test_a_document_of_another_environment_is_not_listed_opened_or_deleted(self):
         row = {"category": "defaults", "result": {"status": "captured", "data": {"isEnabled": False}}}
         task_id = json.loads(self.export(["defaults"], [row])[1])["task_id"]
@@ -2780,7 +2847,8 @@ function Get-EXOMailbox {
                 record.update(facts)
                 self.assertEqual(reachable(), (allowed, allowed))
                 if not allowed:
-                    self.assertEqual(self.read(task_id, method="DELETE")[:2], missing)
+                    for headers in ([], [(b"x-shared-history", b"1")]):
+                        self.assertEqual(self.read(task_id, method="DELETE", headers=headers)[:2], missing)
                     self.assertEqual(self.metadata.items[task_id, task_id]["state"], "saved")
         self.assertEqual(self.blobs.files, files)
 

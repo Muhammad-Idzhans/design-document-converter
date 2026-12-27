@@ -1,5 +1,5 @@
 import type { NextRequest } from "next/server";
-import { changeRefusal, sessionIsMember, sessionOwner, sessionReadsLegacyDocuments } from "@/lib/api-auth";
+import { pageRefusal, requestOwner, signInRefusal, visitorCookie } from "@/lib/api-auth";
 
 export const dynamic = "force-dynamic";
 
@@ -15,17 +15,17 @@ const ALLOWED: Record<string, RegExp[]> = {
   POST: [/^upload$/, /^final-config\/generate$/, new RegExp(`^process/${TASK}$`)],
 };
 
+/** Azure Resources: reading a client's subscriptions and generating their document need a signed-in user. */
+const SIGN_IN = /^(?:azure|final-config)\//;
+
 function refuse(status: number, detail: string) {
   return Response.json({ detail }, { status, headers: { "Cache-Control": "no-store" } });
 }
 
-/** Passes one allowed request of a signed-in user to the backend, with the shared secret and the user's identity. */
+/** Passes one allowed request to the backend, with the shared secret and the user or visitor it is made for. */
 async function forward(request: NextRequest) {
-  const refusal = await changeRefusal(request);
-  if (refusal) return refusal;
-  const owner = await sessionOwner(request);
-  const secret = process.env.ENTRA_RENDER_SECRET;
-  if (!owner || !secret || secret.length < 32) return refuse(503, "The Document Generator backend is not configured.");
+  const foreign = pageRefusal(request);
+  if (foreign) return foreign;
 
   let path: string;
   try {
@@ -34,10 +34,16 @@ async function forward(request: NextRequest) {
     return refuse(404, "Not found");
   }
   if (!ALLOWED[request.method]?.some((pattern) => pattern.test(path))) return refuse(404, "Not found");
+  const refusal = SIGN_IN.test(path) ? await signInRefusal(request) : null;
+  if (refusal) return refusal;
+  const secret = process.env.ENTRA_RENDER_SECRET;
+  if (!secret || secret.length < 32) return refuse(503, "The Document Generator backend is not configured.");
 
-  const headers: Record<string, string> = { Authorization: "Bearer " + secret, "X-Entra-Owner": encodeURIComponent(owner) };
-  if (await sessionIsMember(request)) headers["X-Shared-History"] = "1";
-  if (await sessionReadsLegacyDocuments(request)) headers["X-Legacy-Documents"] = "1";
+  // History is shared: everyone may open a finished document, also one from before creators were recorded. The backend still
+  // gives unfinished documents only to the owner sent here.
+  const { owner, signedIn } = await requestOwner(request);
+  const headers: Record<string, string> = { Authorization: "Bearer " + secret, "X-Entra-Owner": encodeURIComponent(owner),
+    "X-Shared-History": "1", "X-Legacy-Documents": "1" };
   const contentType = request.headers.get("content-type");
   if (contentType) headers["Content-Type"] = contentType;
   // The user's own Azure token, only where it is used. It is passed on and never stored or logged.
@@ -57,6 +63,7 @@ async function forward(request: NextRequest) {
       const value = upstream.headers.get(name);
       if (value) answer.set(name, value);
     }
+    if (path === "upload" && !signedIn) answer.set("Set-Cookie", visitorCookie(owner));
     return new Response(upstream.body, { status: upstream.status, headers: answer });
   } catch {
     return refuse(502, "The Document Generator backend could not be reached.");

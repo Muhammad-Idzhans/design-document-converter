@@ -64,8 +64,9 @@ function load({ env = {}, upstream, items = [{ id: "dev-1" }], here = () => Resp
   return { calls, run };
 }
 
-const cookieFor = async (user, { member = true, oid, ...options } = {}) =>
-  "next-auth.session-token=" + await encode({ token: { sub: user, member, oid }, secret: SECRET, ...options });
+const cookieFor = async (user, options = {}) =>
+  "next-auth.session-token=" + await encode({ token: { sub: user }, secret: SECRET, ...options });
+const VISITOR = "0b6e2f1c-3a4d-4e5f-8a9b-c0d1e2f30415";
 const historyOf = async (app, cookie) =>
   (await app.run("../app/api/history/route.ts").GET(request("/api/history", { cookie }))).json();
 const request = (path, { cookie, method = "GET", body, headers = {} } = {}) => new NextRequest(ORIGIN + path, {
@@ -75,22 +76,34 @@ const task = (taskId) => ({ params: Promise.resolve({ taskId }) });
 const backend = (app, method, path, options = {}) =>
   app.run("../app/api/backend/[...path]/route.ts")[method](request("/api/backend/" + path, { ...options, method }));
 
-/** The legacy operations, as [name, call]. */
-const operations = (app, options) => {
+/** What still needs a signed-in user, as [name, call]: Azure Resources and saving Settings. */
+const signedInOnly = (app, options) => [
+  ["Settings write", () => app.run("../app/api/settings/route.ts")
+    .POST(request("/api/settings", { ...options, method: "POST", body: { exchangeRate: 4.5 } }))],
+  ["Azure subscriptions", () => backend(app, "GET", "azure/subscriptions", options)],
+  ["Azure resource groups", () => backend(app, "GET", `azure/subscriptions/${VISITOR}/resourcegroups`, options)],
+  ["Azure resources", () => backend(app, "GET", `azure/subscriptions/${VISITOR}/resourcegroups/rg/resources`, options)],
+  ["Azure document", () => backend(app, "POST", "final-config/generate", { ...options, body: {} })],
+];
+
+/** What the shared pages use, as [name, call]. */
+const shared = (app, options) => {
   const settings = app.run("../app/api/settings/route.ts");
   return [
     ["History read", () => app.run("../app/api/history/route.ts").GET(request("/api/history", options))],
     ["Settings read", () => settings.GET(request("/api/settings", options))],
     ["Model configuration", () => app.run("../app/api/settings/models/route.ts").GET(request("/api/settings/models", options))],
     ["Task status", () => backend(app, "GET", "status/dev-abcdef012345", options)],
-    ["Settings write", () => settings.POST(request("/api/settings", { ...options, method: "POST", body: { exchangeRate: 4.5 } }))],
     ["Document delete", () => app.run("../app/api/tasks/[taskId]/route.ts")
       .DELETE(request("/api/tasks/dev-abcdef012345", { ...options, method: "DELETE" }), task("dev-abcdef012345"))],
     ["Upload", () => backend(app, "POST", "upload", { ...options, body: {} })],
+    ["Process", () => backend(app, "POST", "process/dev-abcdef012345", { ...options, body: {} })],
+    ["Download", () => backend(app, "GET", "download/dev-abcdef012345", options)],
   ];
 };
+const operations = (app, options) => [...shared(app, options), ...signedInOnly(app, options)];
 
-test("requests without a valid session are refused before any data access", async () => {
+test("Azure Resources and saving Settings need a valid session, and are refused before any data access", async () => {
   const invalid = {
     missing: undefined,
     garbage: "next-auth.session-token=not-a-token",
@@ -101,13 +114,50 @@ test("requests without a valid session are refused before any data access", asyn
   for (const env of [{}, { DISABLE_AUTH: "true", NEXT_PUBLIC_DISABLE_AUTH: "true" }]) {
     for (const [label, cookie] of Object.entries(invalid)) {
       const app = load({ env });
-      for (const [name, call] of operations(app, { cookie })) {
+      for (const [name, call] of signedInOnly(app, { cookie })) {
         const response = await call();
         assert.equal(response.status, 401, `${name}, ${label} cookie`);
         assert.equal(response.headers.get("cache-control"), "no-store");
       }
       assert.deepEqual(app.calls, { cosmos: [], fetch: [] });
+      // The shared pages work, but never as the user an invalid cookie names.
+      for (const [name, call] of shared(app, { cookie })) assert.equal((await call()).status, 200, `${name}, ${label} cookie`);
+      const owners = app.calls.fetch.map(({ init }) => init.headers["X-Entra-Owner"]).filter(Boolean);
+      assert.ok(owners.length >= 5 && owners.every((owner) => /^visitor-[0-9a-f-]{36}$/.test(owner)));
     }
+  }
+});
+
+test("a visitor's browser can follow its own document, and only that one", async () => {
+  const app = load({ upstream: () => Response.json({ task_id: "abcdef012345" }) });
+  const owner = () => app.calls.fetch.at(-1).init.headers["X-Entra-Owner"];
+  const started = await backend(app, "POST", "upload", { body: {} });
+  const [pair, ...attributes] = started.headers.get("set-cookie").split("; ");
+  assert.deepEqual(attributes, ["Path=/", "HttpOnly", "SameSite=Lax"]);
+  assert.equal(owner(), pair.replace("document-visitor=", "visitor-"));
+  const creator = owner();
+  for (const path of ["status/abcdef012345", "thumbnails/abcdef012345/slide_1.jpg"]) {
+    const response = await backend(app, "GET", path, { cookie: pair });
+    assert.equal(owner(), creator);
+    assert.equal(response.headers.get("set-cookie"), null);
+  }
+  await backend(app, "GET", "status/abcdef012345");
+  assert.notEqual(owner(), creator); // another browser
+  // A made-up cookie never becomes another user, and a signed-in user stays that user.
+  for (const value of ["user-a", "visitor-user-a", "", VISITOR.toUpperCase(), VISITOR + "x", "../" + VISITOR]) {
+    await backend(app, "GET", "status/abcdef012345", { cookie: "document-visitor=" + value });
+    assert.match(owner(), /^visitor-[0-9a-f-]{36}$/);
+    assert.notEqual(owner(), "visitor-" + value);
+  }
+  const signedIn = await backend(app, "POST", "upload", { cookie: `${await cookieFor("user-a")}; document-visitor=${VISITOR}`, body: {} });
+  assert.deepEqual([owner(), signedIn.headers.get("set-cookie")], ["user-a", null]);
+  const https = load({ env: { NEXTAUTH_URL: "https://test.example" } });
+  assert.match((await backend(https, "POST", "upload", { body: {} })).headers.get("set-cookie"), /; Secure$/);
+  // The list tells every browser that it may delete the finished document.
+  const list = load({ items: [{ id: "abcdef012345", status: "completed", owner: creator, ...HERE_ONLY }] });
+  for (const cookie of [pair, undefined, "document-visitor=" + VISITOR]) {
+    const { data, signedIn: session } = await historyOf(list, cookie);
+    assert.deepEqual([data[0].can_open, data[0].can_delete, session], [true, true, false]);
   }
 });
 
@@ -126,7 +176,7 @@ test("on an https site only the secure session cookie is accepted", async () => 
     const plain = await cookieFor("user-a");
     for (const [cookie, status] of [["__Secure-" + plain, 200], [plain, 401]]) {
       const app = load({ env: { NEXTAUTH_URL: "https://test.example" } });
-      for (const [name, call] of operations(app, { cookie, headers: { origin: "https://test.example" } })) {
+      for (const [name, call] of signedInOnly(app, { cookie, headers: { origin: "https://test.example" } })) {
         assert.equal((await call()).status, status, name);
       }
     }
@@ -137,8 +187,8 @@ test("on an https site only the secure session cookie is accepted", async () => 
 
 test("a signed-in user can read History, read and save Settings, and delete a legacy document", async () => {
   const app = load();
-  for (const [name, call] of operations(app, { cookie: await cookieFor("user-a"),
-    headers: { origin: ORIGIN, "sec-fetch-site": "same-origin" } })) {
+  const options = { cookie: await cookieFor("user-a"), headers: { origin: ORIGIN, "sec-fetch-site": "same-origin" } };
+  for (const [name, call] of [...shared(app, options), ...signedInOnly(app, options).slice(0, 1)]) {
     assert.equal((await call()).status, 200, name);
   }
   assert.deepEqual(app.calls.cosmos, ["query", "read", "read", "replace"]);
@@ -146,16 +196,17 @@ test("a signed-in user can read History, read and save Settings, and delete a le
     [[undefined, "http://backend.invalid/api/environment"], [undefined, "http://backend.invalid/api/model-configuration"],
       ["GET", "http://backend.invalid/api/status/dev-abcdef012345"],
       ["DELETE", "http://backend.invalid/api/tasks/dev-abcdef012345"],
-      ["POST", "http://backend.invalid/api/upload"]]);
+      ["POST", "http://backend.invalid/api/upload"], ["POST", "http://backend.invalid/api/process/dev-abcdef012345"],
+      ["GET", "http://backend.invalid/api/download/dev-abcdef012345"]]);
   for (const { init } of app.calls.fetch) assert.equal(init.headers.Authorization, "Bearer " + RENDER_SECRET);
   for (const { init } of app.calls.fetch.slice(2)) assert.equal(init.headers["X-Entra-Owner"], "user-a");
 });
 
-test("cross-site changes are refused even with a valid session", async () => {
+test("cross-site requests are refused even with a valid session", async () => {
   const cookie = await cookieFor("user-a");
   for (const headers of [{ origin: "https://other.example" }, { "sec-fetch-site": "cross-site" }]) {
     const app = load();
-    for (const [name, call] of operations(app, { cookie, headers }).slice(3)) {
+    for (const [name, call] of operations(app, { cookie, headers })) {
       assert.equal((await call()).status, 403, name);
     }
     assert.deepEqual(app.calls, { cosmos: [], fetch: [] });
@@ -169,61 +220,83 @@ test("the owner always comes from the session, never from the request", async ()
   assert.equal(app.calls.fetch[0].init.headers["X-Entra-Owner"], encodeURIComponent("user b/ü"));
 });
 
-test("History is shared, says what each user may do, and never sends a creator to the browser", async () => {
+test("everyone sees the same History and can delete what is finished or failed; creators stay on the server", async () => {
   const me = encodeURIComponent("user b/ü");
-  const ids = { own: "a", "own-running": "b", other: "c", "other-running": "d", old: "e", empty: "f", odd: "0" };
+  const ids = { own: "a", "own-running": "b", other: "c", "other-running": "d", old: "e", empty: "f", odd: "0", failed: "1", "old-failed": "2" };
   const nameOf = ({ id }) => Object.keys(ids).find((name) => ids[name].repeat(12) === id);
+  const cost = { total_cost_usd: 1.23 };
   const app = load({ items: Object.entries({
     own: { owner: me, status: "completed" }, "own-running": { owner: me, status: "processing" },
     other: { owner: "user-a", status: "completed" }, "other-running": { owner: "user-a", status: "processing" },
-    old: { status: "completed" }, empty: { owner: "", status: "completed" }, odd: { owner: [me], status: "completed" },
+    old: { status: "completed", cost_summary: cost }, empty: { owner: "", status: "completed" }, odd: { owner: [me], status: "completed" },
+    failed: { owner: "user-a", status: "failed" }, "old-failed": { status: "failed" },
   }).map(([name, record]) => ({ id: ids[name].repeat(12), ...HERE_ONLY, ...record })) });
-  const response = await app.run("../app/api/history/route.ts")
-    .GET(request("/api/history?owner=user-a", { cookie: await cookieFor("user b/ü") }));
-  const { data, hidden } = await response.json();
-  assert.deepEqual(data.map((item) => [nameOf(item), item.can_open, item.can_delete]), [["own", true, true], ["own-running", true, true],
-    ["other", true, false], ["other-running", false, false], ["odd", false, false]]);
-  assert.equal(hidden, 2);
-  assert.ok(data.every((item) => !("owner" in item) && !("environment" in item)));
-  // A guest, and a session from before membership was recorded, gets only their own documents.
-  for (const member of [false, undefined, null, "true", 1]) {
-    const cookie = "next-auth.session-token=" + await encode({ token: { sub: "user b/ü", member }, secret: SECRET });
-    const own = await historyOf(app, cookie);
-    assert.deepEqual([own.shared, own.hidden, own.data.map(nameOf)], [false, 0, ["own", "own-running"]]);
-    await backend(app, "GET", "download/abcdef012345", { cookie, headers: { "x-shared-history": "1" } });
-    assert.equal(app.calls.fetch.at(-1).init.headers["X-Shared-History"], undefined);
+  const open = { own: true, "own-running": false, other: true, "other-running": false, old: true, empty: true, odd: false, failed: false, "old-failed": false };
+  const running = ["own-running", "other-running"];
+  for (const [cookie, mine] of [[undefined, []], [await cookieFor("someone"), []], [await cookieFor("user b/ü"), ["own", "own-running"]]]) {
+    const { data, hidden, signedIn } = await (await app.run("../app/api/history/route.ts")
+      .GET(request("/api/history?owner=user-a", { cookie }))).json();
+    assert.deepEqual(data.map((item) => [nameOf(item), item.can_open, item.can_delete]),
+      Object.keys(open).map((name) => [name, open[name] || mine.includes(name), !running.includes(name) || mine.includes(name)]));
+    assert.deepEqual([hidden, signedIn], [0, Boolean(cookie)]);
+    assert.deepEqual(data.find((item) => nameOf(item) === "old").cost_summary, cost);
+    assert.ok(data.every((item) => !["owner", "environment", "state", "serviceFailures"].some((key) => key in item)));
+    await backend(app, "GET", "download/abcdef012345", { cookie });
+    const { headers } = app.calls.fetch.at(-1).init;
+    assert.deepEqual([headers["X-Shared-History"], headers["X-Legacy-Documents"]], ["1", "1"]);
   }
-  await backend(app, "GET", "download/abcdef012345", { cookie: await cookieFor("user-a") });
-  assert.equal(app.calls.fetch.at(-1).init.headers["X-Shared-History"], "1");
   assert.doesNotMatch(app.calls.queries[0].query.split(" WHERE ")[1], /owner/);
 });
 
-test("documents without a creator are only for the members an administrator named, and nobody can delete them", async () => {
-  const oid = "0b6e2f1c-3a4d-4e5f-8a9b-c0d1e2f30415", another = "1b6e2f1c-3a4d-4e5f-8a9b-c0d1e2f30415";
-  const cost = { total_cost_usd: 1.23 };
-  const items = [{ status: "completed", cost_summary: cost }, { status: "completed", owner: null }, { status: "completed", owner: "" },
-    { status: "failed" }, { status: "completed", isDeleted: true }].map((record, i) => ({ id: String(i).repeat(12), ...HERE_ONLY, ...record }));
-  items.push({ id: "abcdef012345", status: "completed" }); // its environment is not recorded: hidden from a named member too
-  const readers = { LEGACY_DOCUMENT_READERS: ` ${another}, ${oid.toUpperCase()} ` };
-  const seen = async (env, cookie) => {
-    const app = load({ env, items });
-    const { data, hidden } = await historyOf(app, cookie);
-    await backend(app, "GET", "download/000000000000", { cookie, headers: { "x-legacy-documents": "1" } });
-    return [data.map((item) => [item.can_open, item.can_delete]), hidden, app.calls.fetch.at(-1).init.headers["X-Legacy-Documents"], data];
+test("an old failed generation without a recorded environment is listed but never opens; contradictions stay hidden", async () => {
+  const count = async (record, options = {}) => {
+    const { data, hidden } = await historyOf(load({ items: [{ id: "abcdef012345", taskId: "abcdef012345", status: "failed", ...record }], ...options }));
+    return [data.length, hidden, data[0]?.can_open, data[0]?.can_delete];
   };
-  const [rows, hidden, header, data] = await seen(readers, await cookieFor("user-a", { oid }));
-  assert.deepEqual([rows, hidden, header], [[[true, false], [true, false], [true, false], [false, false], [false, false]], 1, "1"]);
-  assert.deepEqual(data[0].cost_summary, cost);
-  assert.ok(data.every((item) => !("owner" in item)));
-  for (const [env, cookie, count] of [
-    [{}, await cookieFor("user-a", { oid }), 6], [{ LEGACY_DOCUMENT_READERS: "" }, await cookieFor("user-a", { oid }), 6],
-    [{ LEGACY_DOCUMENT_READERS: "*" }, await cookieFor("user-a", { oid }), 6], [{ LEGACY_DOCUMENT_READERS: another }, await cookieFor("user-a", { oid }), 6],
-    [{ LEGACY_DOCUMENT_READERS: oid.slice(0, -1) }, await cookieFor("user-a", { oid }), 6], [{ LEGACY_DOCUMENT_READERS: "user-a" }, await cookieFor("user-a", { oid }), 6],
-    [readers, await cookieFor("user-a"), 6], [readers, await cookieFor("user-a", { oid: "" }), 6], [readers, await cookieFor("user-a", { oid: [oid] }), 6],
-    [readers, await cookieFor("user-a", { oid, member: false }), 0]]) {
-    const [none, left, sent] = await seen(env, cookie);
-    assert.deepEqual([none, left, sent], [[], count, undefined], JSON.stringify(env));
+  const kept = [0, 1, undefined, undefined], absent = [0, 0, undefined, undefined];
+  for (const record of [{}, { owner: null, environment: null, storage: null }, { owner: "user-b" }]) {
+    assert.deepEqual(await count(record), [1, 0, false, false]);
   }
+  for (const record of [{ status: "completed" }, { status: "processing" }, { environment: ["production"] },
+    { storage: { container: "synthetic-dev" } }, { storage: { container: "" } }, { storage: "synthetic-prod" }]) {
+    assert.deepEqual(await count(record), kept, JSON.stringify(record));
+  }
+  assert.deepEqual(await count({ environment: "dev" }), absent);
+  assert.deepEqual(await count({}, { here: () => Response.json(ENVIRONMENTS.environments.dev) }), absent); // never in Test
+  assert.equal((await count({ ...HERE_ONLY, status: "completed", isDeleted: true }))[2], false);
+});
+
+test("Microsoft 365 documents are listed for everyone with their name, but without creator, tenant or services", async () => {
+  const record = { id: M365_TASK, taskId: M365_TASK, documentType: "Microsoft 365 Final Configuration", state: "saved", owner: "user-a",
+    filename: "Client", generated_filename: "Client_Microsoft_365_Configuration", tenantId: "secret tenant", blobPath: "entra-history/secret",
+    createdAt: "2026-12-26T00:00:00Z", cost_summary: { total_usd: 1 }, cost_metrics: { llm_tokens_prompt: 1 }, serviceFailures: [{ service: "secret" }],
+    environment: "production", storage: { container: "synthetic-prod", secret: 1 } };
+  const list = (change, options = {}, cookie) => historyOf(load({ items: [{ ...record, ...change }], ...options }), cookie);
+  for (const cookie of [undefined, await cookieFor("user-b"), await cookieFor("user-a")]) {
+    const { data, hidden } = await list({}, {}, cookie);
+    assert.deepEqual([data, hidden], [[{ id: M365_TASK, taskId: M365_TASK, documentType: record.documentType, createdAt: record.createdAt,
+      status: "completed", completeness: "partial", filename: "Client", generated_filename: "Client_Microsoft_365_Configuration",
+      cost_metrics: record.cost_metrics, cost_summary: record.cost_summary, can_open: true, can_delete: true }], 0]);
+    assert.doesNotMatch(JSON.stringify(data), /secret|user-a/);
+  }
+  assert.equal("completeness" in (await list({ serviceFailures: [] })).data[0], false);
+  // An interrupted deletion stays listed, so that anyone can finish it.
+  const [interrupted] = (await list({ state: "deleting" })).data;
+  assert.deepEqual([interrupted.status, interrupted.can_open, interrupted.can_delete], ["deleting", false, true]);
+  const dev = { here: () => Response.json(ENVIRONMENTS.environments.dev) }, inDev = { storage: { container: "synthetic-dev" } };
+  for (const [change, options, listed] of [[{ state: "pending" }, {}, 0], [{ state: "saving" }, {}, 0], [{ state: "deleting", environment: "dev" }, {}, 0], [{ environment: "dev" }, {}, 0],
+    [{ environment: undefined }, {}, 0], [{ storage: { container: "synthetic-dev" } }, {}, 0], [{}, dev, 0],
+    [{ environment: undefined, storage: undefined }, dev, 1], [{ environment: "dev", ...inDev }, dev, 1]]) {
+    assert.equal((await list(change, options)).data.length, listed, JSON.stringify(change));
+  }
+  // The shared route cannot reach one, whoever asks.
+  for (const path of ["status/", "download/"]) assert.equal((await backend(load(), "GET", path + M365_TASK)).status, 404);
+});
+
+test("a user's own Microsoft 365 documents replace their shared entries, so nothing is counted twice", () => {
+  const { mergeHistory } = load().run("../lib/merge-history.ts");
+  const merged = mergeHistory([{ taskId: "a" }, { taskId: M365_TASK, can_delete: true }, { taskId: "entra-b", can_delete: true }], [{ taskId: M365_TASK, name: "mine" }]);
+  assert.deepEqual(JSON.parse(JSON.stringify(merged)), [{ taskId: "a" }, { taskId: "entra-b", can_delete: true }, { taskId: M365_TASK, name: "mine" }]);
 });
 
 test("History lists only documents proven to belong to this environment, by the same rules as the backend", async () => {
@@ -234,8 +307,8 @@ test("History lists only documents proven to belong to this environment, by the 
       const { data, hidden } = await historyOf(app, cookie);
       assert.deepEqual([data.length, hidden], [Number(expected === "here"), Number(expected === "unproven")], `${name}: ${note}`);
       assert.equal(app.calls.fetch[0].init.headers.Authorization, "Bearer " + RENDER_SECRET);
-      const guest = await historyOf(app, await cookieFor("guest", { member: false }));
-      assert.deepEqual([guest.data.length, guest.hidden], [0, 0], `${name}: ${note}`);
+      const visitor = await historyOf(app);
+      assert.deepEqual([visitor.data.length, visitor.hidden], [data.length, hidden], `${name}: ${note}`);
     }
   }
 });
@@ -254,7 +327,7 @@ test("History shows nothing when the backend cannot confirm its environment", as
   }
 });
 
-test("sign-in is not offered without the Enfrasys tenant, and only its own accounts are members", async () => {
+test("sign-in is not offered without the Enfrasys tenant", async () => {
   for (const [tenant, count] of [["", 0], ["synthetic-tenant", 1]]) {
     let options;
     const mod = { exports: {} };
@@ -263,16 +336,7 @@ test("sign-in is not offered without the Enfrasys tenant, and only its own accou
       process: { env: { ENFRASYS_APPLICATION_CLIENT_ID: "id", ENFRASYS_CLIENT_SECRET_VALUE: "synthetic", ENFRASYS_DIRECTORY_TENANT_ID: tenant } },
       require: (name) => name === "next-auth" ? (config) => { options = config; } : name.startsWith("next-auth/") ? (config) => config : {} });
     assert.equal(options.providers.length, count);
-    if (!count) continue;
-    assert.equal(options.providers[0].tenantId, tenant);
-    const tid = "11111111-1111-4111-8111-111111111111", iss = `https://login.microsoftonline.com/${tid}/v2.0`;
-    const member = async (claims) => (await options.callbacks.jwt({ token: { sub: "u", member: true }, profile: { name: "n", tid, iss, ...claims } })).member;
-    for (const claims of [{}, { idp: iss }, { idp: `https://sts.windows.net/${tid}/` }, { acct: 0 }]) assert.equal(await member(claims), true);
-    for (const claims of [{ idp: "https://sts.windows.net/22222222-2222-4222-8222-222222222222/" }, { idp: "live.com" }, { idp: "mail" }, { idp: "" },
-      { idp: null }, { acct: 1 }, { acct: "1" }, { tid: "" }, { tid: undefined }]) assert.equal(await member(claims), false, JSON.stringify(claims));
-    assert.equal((await options.callbacks.jwt({ token: { sub: "u" } })).member, undefined);
-    assert.equal((await options.callbacks.jwt({ token: { sub: "u", oid: "old" }, profile: { tid, iss, oid: "new" } })).oid, "new");
-    assert.equal((await options.callbacks.jwt({ token: { sub: "u", oid: "old" }, profile: { tid, iss } })).oid, undefined);
+    if (count) assert.equal(options.providers[0].tenantId, tenant);
   }
 });
 
@@ -343,37 +407,61 @@ test("the legacy delete route refuses Microsoft 365 documents and path-like ids"
   assert.deepEqual(app.calls.fetch, []);
 });
 
-test("another user's Microsoft 365 task, document and delete are refused; the owner's succeed", async () => {
+test("deleting asks the backend for exactly the selected document, marked as shared, whoever asks", async () => {
+  for (const cookie of [undefined, await cookieFor("user-a")]) {
+    const app = load(), route = app.run("../app/api/tasks/[taskId]/route.ts");
+    // A caller cannot choose the owner or add anything to the request.
+    const response = await route.DELETE(request("/api/tasks/dev-abcdef012345?task=dev-bbbbbbbbbbbb",
+      { cookie, method: "DELETE", headers: { "x-entra-owner": "user-b" } }), task("dev-abcdef012345"));
+    assert.equal(response.status, 200);
+    assert.equal(app.calls.fetch.length, 1);
+    const [{ url, init }] = app.calls.fetch;
+    assert.deepEqual([init.method, url], ["DELETE", "http://backend.invalid/api/tasks/dev-abcdef012345"]);
+    assert.deepEqual(Object.keys(init.headers), ["Authorization", "X-Entra-Owner", "X-Shared-History"]);
+    assert.equal(init.headers["X-Shared-History"], "1");
+    assert.match(init.headers["X-Entra-Owner"], cookie ? /^user-a$/ : /^visitor-[0-9a-f-]{36}$/);
+  }
+});
+
+test("everyone reads and deletes a saved Microsoft 365 document; saving it again stays with its creator", async () => {
   const DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
   const app = load({ upstream: (url, init) => {
-    // Stands in for the backend rule: the record belongs to user-a.
+    // Stands in for the backend rule: the saved record belongs to user-a. Saving is never marked as shared.
     assert.equal(init.headers.Authorization, "Bearer " + RENDER_SECRET);
-    if (init.headers["X-Entra-Owner"] !== "user-a") return Response.json({ detail: "Not found" }, { status: 404 });
+    assert.equal(init.headers["X-Shared-History"], init.method === "POST" ? undefined : "1");
+    assert.ok(url.startsWith("http://backend.invalid/api/m365/entra/tasks/" + M365_TASK + "?"));
+    if (init.headers["X-Entra-Owner"] !== "user-a" && !init.headers["X-Shared-History"]) return Response.json({ detail: "Not found" }, { status: 404 });
     return new Response("{}", { headers: { "content-type": url.includes("document=true") ? DOCX : "application/json" } });
   } });
   const route = app.run("../app/api/m365/entra/tasks/[taskId]/route.ts");
   const path = "/api/m365/entra/tasks/" + M365_TASK;
-  for (const [user, status] of [["user-a", 200], ["user-b", 404], [null, 401]]) {
+  for (const [user, change] of [["user-a", 200], ["user-b", 404], [null, 401]]) {
     const cookie = user ? await cookieFor(user) : undefined;
-    // A caller cannot choose the owner.
-    const headers = { "x-entra-owner": "user-a" };
-    for (const [method, query] of [["GET", ""], ["GET", "?document=true"], ["DELETE", ""]]) {
+    // A caller cannot choose the owner or mark a request as shared.
+    const headers = { "x-entra-owner": "user-a", "x-shared-history": "1" };
+    for (const [method, query, status] of [["GET", "", 200], ["GET", "?document=true", 200], ["POST", "", change], ["DELETE", "", 200]]) {
       const response = await route[method](request(path + query, { cookie, method, headers }), task(M365_TASK));
       assert.equal(response.status, status, `${user} ${method}${query}`);
     }
   }
-  assert.equal(app.calls.fetch.length, 6, "the signed-out requests never reach the backend");
+  assert.equal(app.calls.fetch.length, 11, "signed out, saving never reaches the backend");
+  for (const headers of [{ authorization: "Bearer x" }, { origin: "https://other.invalid" }, { "sec-fetch-site": "cross-site" }]) {
+    for (const method of ["GET", "DELETE"]) {
+      assert.equal((await route[method](request(path, { headers, method }), task(M365_TASK))).status, 403);
+    }
+  }
+  assert.equal(app.calls.fetch.length, 11);
 });
 
-test("every application page needs a session, including each History page", async () => {
+test("only the Final Configuration pages need a session; the others are open", async () => {
   const { unstable_doesMiddlewareMatch } = nodeRequire("next/experimental/testing/server");
   const app = load();
   const middleware = app.run("../middleware.ts");
   const event = { waitUntil() {} };
   const cookie = await cookieFor("user-a");
-  for (const path of ["/history", "/history/dev-abcdef012345", "/history/" + M365_TASK, "/dashboard", "/settings",
-    "/generate/design-document", "/generate/final-config/tasks/dev-1/review"]) {
-    assert.ok(unstable_doesMiddlewareMatch({ config: middleware.config, nextConfig: {}, url: path }), path);
+  const matches = (url) => unstable_doesMiddlewareMatch({ config: middleware.config, nextConfig: {}, url });
+  for (const path of ["/generate/final-config", "/generate/final-config/tasks/dev-1/processing", "/generate/final-config/tasks/dev-1/review"]) {
+    assert.ok(matches(path), path);
     const refused = await middleware.default(request(path), event);
     assert.equal(refused.status, 307, path);
     const target = new URL(refused.headers.get("location"));
@@ -382,14 +470,23 @@ test("every application page needs a session, including each History page", asyn
     const allowed = await middleware.default(request(path, { cookie }), event);
     assert.notEqual(allowed?.status, 307, path);
   }
+  for (const path of ["/history", "/history/dev-abcdef012345", "/dashboard", "/settings", "/generate/design-document",
+    "/generate/design-document/tasks/dev-1/setup"]) assert.ok(!matches(path), path);
+  // The start page leads to the Design Document, unless a sign-in brought the user here.
+  for (const [path, location] of [["/", ORIGIN + "/generate/design-document"], ["/?callbackUrl=%2Fgenerate%2Ffinal-config", null], ["/?error=Callback", null]]) {
+    assert.equal((await middleware.default(request(path), event)).headers.get("location"), location, path);
+  }
 });
 
-test("every API route except NextAuth itself contains a session check", () => {
+test("every API route except NextAuth itself checks its caller, and only the shared ones do so without a session", () => {
   const root = new URL("../app/api/", import.meta.url);
   const routes = fs.readdirSync(root, { recursive: true }).map((file) => file.replaceAll("\\", "/"))
     .filter((file) => file.endsWith("route.ts") && !file.startsWith("auth/"));
   assert.ok(routes.length >= 15);
+  const open = ["backend/[...path]/route.ts", "history/route.ts", "settings/models/route.ts", "settings/route.ts", "tasks/[taskId]/route.ts"];
   for (const file of routes) {
-    assert.match(fs.readFileSync(new URL(file, root), "utf8"), /await (getToken|sessionRefusal|changeRefusal)\(/, file);
+    const source = fs.readFileSync(new URL(file, root), "utf8");
+    if (open.includes(file)) assert.match(source, /(refusal|foreign) = pageRefusal\(request\);/, file);
+    else assert.match(source, /await getToken\(/, file);
   }
 });

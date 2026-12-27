@@ -238,7 +238,7 @@ class UploadFailureLogging(unittest.TestCase):
             reason = f"PPTX to PDF conversion failed: LibreOffice exited with code 81 for {file_path} token={SECRET}"
             update = Mock()
             log = io.StringIO()
-            with patch.object(design_doc_agents, "update_task", update), \
+            with patch.object(design_doc_agents, "update_task", update), patch.object(design_doc_agents, "require_pptx"), \
                     patch.object(design_doc_agents, "generate_slide_thumbnails", side_effect=RuntimeError(reason)), \
                     contextlib.redirect_stdout(log):
                 design_doc_agents.process_initial_upload("dev-abc123", file_path, None, f"source_{CUSTOMER_FILE}", task_dir)
@@ -255,7 +255,7 @@ class UploadFailureLogging(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             update = Mock()
             log = io.StringIO()
-            with patch.object(design_doc_agents, "update_task", update), \
+            with patch.object(design_doc_agents, "update_task", update), patch.object(design_doc_agents, "require_pptx"), \
                     patch.object(design_doc_agents, "generate_slide_thumbnails"), \
                     patch.object(design_doc_agents, "extract_preview", return_value={"slides": []}), \
                     contextlib.redirect_stdout(log):

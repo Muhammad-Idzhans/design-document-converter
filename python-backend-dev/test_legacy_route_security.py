@@ -443,33 +443,93 @@ class LegacyRouteSecurity(unittest.TestCase):
     # ----- Owners -----------------------------------------------------------------------------------------------------
 
     READS = (("GET", "/api/status/{}"), ("GET", "/api/download/{}"))
-    CREATOR_ONLY = (("GET", "/api/thumbnails/{}/slide_1.jpg"), ("POST", "/api/process/{}"), ("DELETE", "/api/tasks/{}"))
+    CREATOR_ONLY = (("GET", "/api/thumbnails/{}/slide_1.jpg"), ("POST", "/api/process/{}"))
+    DELETE = (("DELETE", "/api/tasks/{}"),)
+    EVERY = READS + CREATOR_ONLY + DELETE
 
     def answers(self, requests, headers, task_id="abcdef012345"):
         return [asgi(method, path.format(task_id), headers + JSON)[0] for method, path in requests]
 
-    def test_a_completed_document_is_shared_but_only_its_creator_can_change_it(self):
+    def test_a_completed_document_is_shared_but_only_its_creator_can_generate_it(self):
         folder = self.make_task("abcdef012345")
         before = snapshot(self.tmp)
         self.assertEqual(self.answers(self.READS, AS_OTHER), [200, 200])
-        self.assertEqual(self.answers(self.CREATOR_ONLY, AS_OTHER), [403] * 3)
+        self.assertEqual(self.answers(self.CREATOR_ONLY, AS_OTHER), [403] * 2)
         for flag in ([], [("x-shared-history", "")], [("x-shared-history", "0")], [("x-shared-history", "true")]):
-            self.assertEqual(self.answers(self.READS + self.CREATOR_ONLY, AS_GUEST + flag), [403] * 5)
-        self.assertEqual(self.answers(self.READS + self.CREATOR_ONLY, TRUSTED), [403] * 5)  # no user named
-        self.assertEqual(self.answers(self.READS + self.CREATOR_ONLY, AS_OTHER, "ffffffffffff"), [404] * 5)
+            self.assertEqual(self.answers(self.EVERY, AS_GUEST + flag), [403] * 5)
+        self.assertEqual(self.answers(self.EVERY, TRUSTED), [403] * 5)  # no user named
+        self.assertEqual(self.answers(self.EVERY, AS_OTHER, "ffffffffffff"), [404] * 5)
         self.assertEqual(snapshot(self.tmp), before)
-        self.assertEqual(self.answers(self.CREATOR_ONLY, AUTH), [200, 409, 200])
+        self.assertEqual(self.answers(self.CREATOR_ONLY + self.DELETE, AUTH), [200, 409, 200])
         self.assertFalse(folder.exists())
+
+    def test_everyone_can_delete_a_listed_document_and_only_that_one_goes(self):
+        """Design Document and Azure Resources, finished or failed, whoever made it, against a database and a storage in memory."""
+        target, near = "dev-abcdef012345", ("dev-abcdef012346", "dev-" + UUID_ID, "dev-bbbbbbbbbbbb")
+        kinds = ("Design Document", "Final Configuration Document")
+        for kind, status, owner in [(kind, status, owner) for kind in kinds for status in ("completed", "failed")
+                                    for owner in (OWNER, OTHER, "visitor-" + UUID_ID, "", None, "missing")]:
+            with self.subTest(kind=kind, status=status, owner=owner):
+                database, stored = {}, {}
+                for task_id in (target, *near):
+                    self.make_task(task_id, status=status, documentType=kind, owner=owner)
+                    database[task_id] = {"id": task_id, "taskId": task_id, "status": status, "documentType": kind, "owner": owner,
+                                         "environment": "dev", "blobPath": task_id + "/x.docx", "cost_summary": {"total_cost_usd": 1.23}}
+                    if owner == "missing":
+                        del database[task_id]["owner"], self.records[task_id]["owner"]
+                    stored.update({task_id + "/x.docx": b"x", task_id + "/slide_1.jpg": b"x"})
+                stored["entra-history/entra-" + "a" * 32 + "/x.docx"] = b"x"
+                before, files, folders = json.loads(json.dumps(database)), dict(stored), snapshot(self.upload)
+                cosmos, service = MagicMock(), MagicMock()
+                cosmos.read_item.side_effect = lambda item, partition_key: json.loads(json.dumps(database[item]))
+                cosmos.upsert_item.side_effect = lambda record: database.update({record["id"]: record})
+                container = service.from_connection_string.return_value.get_container_client.return_value
+
+                def blob(name):
+                    found = MagicMock()
+                    found.name = name
+                    return found
+
+                container.list_blobs.side_effect = lambda name_starts_with: [blob(n) for n in stored if n.startswith(name_starts_with)]
+                container.delete_blob.side_effect = stored.pop
+                with patch.object(app_dev, "cosmos_tasks_container", cosmos), patch.object(app_dev, "BlobServiceClient", service), \
+                        patch.dict("os.environ", {"AZURE_STORAGE_CONNECTION_STRING": "synthetic"}):
+                    if owner != OTHER:
+                        self.assertEqual(self.delete(target, AS_GUEST)[0], 403)  # without the frontend's mark
+                    self.assertEqual((database, stored), (before, files))
+                    self.assertEqual(self.delete(target, AS_OTHER)[0], 200)
+                gone = database.pop(target)
+                self.assertTrue(gone.pop("isDeleted") and gone.pop("deletedAt"))
+                self.assertEqual(gone, {**before.pop(target), "blobPath": None})  # creator and cost stay as they were
+                self.assertEqual(database, before)
+                self.assertEqual(stored, {name: data for name, data in files.items() if not name.startswith(target + "/")})
+                inside = str(self.upload / target)
+                self.assertEqual(snapshot(self.upload), {path: data for path, data in folders.items()
+                                                         if path != inside and not path.startswith(inside + os.sep)})
+
+    def test_the_stored_record_also_has_to_be_finished_before_someone_else_deletes_it(self):
+        folder = self.make_task("dev-abcdef012345")
+        cosmos = MagicMock()
+        stored = {"id": "dev-abcdef012345", "owner": OWNER, "status": "completed"}
+        with patch.object(app_dev, "cosmos_tasks_container", cosmos):
+            for change in ({"status": "processing"}, {"status": None}, {"environment": "production"},
+                           {"storage": {"container": "another"}}, {"documentType": ENTRA_DOCUMENT_TYPE}):
+                cosmos.read_item.return_value = {**stored, **change}
+                self.assertEqual(self.delete("dev-abcdef012345", AS_OTHER)[0], 404, change)
+        cosmos.upsert_item.assert_not_called()
+        self.assertTrue(folder.exists())
 
     def test_an_unfinished_document_is_only_for_its_creator(self):
         self.make_task("abcdef012345")
-        for status in ("processing_upload", "upload_complete", "processing", "failed", None, ["completed"]):
+        for status in ("processing_upload", "upload_complete", "processing", None, ["completed"]):
             self.records["abcdef012345"]["status"] = status
-            self.assertEqual(self.answers(self.READS + self.CREATOR_ONLY, AS_OTHER), [403] * 5, status)
+            self.assertEqual(self.answers(self.EVERY, AS_OTHER), [403] * 5, status)
             self.assertEqual(self.answers(self.READS, AUTH), [200, 200], status)
+        self.records["abcdef012345"]["status"] = "failed"  # listed for everyone, but there is nothing to open
+        self.assertEqual(self.answers(self.READS + self.CREATOR_ONLY, AS_OTHER), [403] * 4)
         self.background.assert_not_called()
 
-    def test_a_document_without_a_creator_opens_only_for_a_named_member_and_nobody_can_change_it(self):
+    def test_a_document_without_a_creator_opens_only_when_marked_and_nobody_can_generate_it(self):
         folder = self.make_task("abcdef012345", cost_summary={"total_cost_usd": 1.23})
         record, files = self.records["abcdef012345"], snapshot(self.tmp)
         named_guest = AS_GUEST + [("x-legacy-documents", "1")]
@@ -479,12 +539,13 @@ class LegacyRouteSecurity(unittest.TestCase):
                 del record["owner"]
             before = json.dumps(record)
             for headers in (AUTH, AS_GUEST, AS_OTHER, named_guest, AS_OTHER + [("x-legacy-documents", "true")]):
-                self.assertEqual(self.answers(self.READS + self.CREATOR_ONLY, headers), [403] * 5, (owner, headers))
-            self.assertEqual(self.answers(self.READS + self.CREATOR_ONLY, []), [403] * 5)  # not through the application
+                self.assertEqual(self.answers(self.READS + self.CREATOR_ONLY, headers), [403] * 4, (owner, headers))
+            for headers in (AUTH, AS_GUEST, named_guest):
+                self.assertIn(b"cannot be changed or deleted", self.delete("abcdef012345", headers)[1])
+            self.assertEqual(self.answers(self.EVERY, []), [403] * 5)  # not through the application
             self.assertEqual(self.answers(self.READS, AS_LEGACY_READER), [200, 200], owner)
             self.assertEqual(asgi("GET", "/api/download/abcdef012345", AS_LEGACY_READER)[1], b"document of abcdef012345")
-            self.assertEqual(self.answers(self.CREATOR_ONLY, AS_LEGACY_READER), [403] * 3, owner)
-            self.assertIn(b"cannot be changed or deleted", self.delete("abcdef012345", AS_LEGACY_READER)[1])
+            self.assertEqual(self.answers(self.CREATOR_ONLY, AS_LEGACY_READER), [403] * 2, owner)
             for unfinished in ({"status": "failed"}, {"status": "processing"}, {"isDeleted": True}):
                 with patch.dict(record, unfinished):
                     self.assertEqual(self.answers(self.READS, AS_LEGACY_READER), [403, 403], unfinished)
@@ -498,13 +559,13 @@ class LegacyRouteSecurity(unittest.TestCase):
         for owner in (0, False, [], [OWNER], {}):
             self.records["abcdef012345"]["owner"] = owner
             for headers in (AUTH, AS_OTHER, AS_LEGACY_READER):
-                self.assertEqual(self.answers(self.READS + self.CREATOR_ONLY, headers), [403] * 5, owner)
+                self.assertEqual(self.answers(self.READS + self.CREATOR_ONLY, headers), [403] * 4, owner)
 
     def test_a_named_member_gets_no_more_than_others_from_documents_with_a_creator(self):
         self.make_task("abcdef012345")
-        self.assertEqual(self.answers(self.READS + self.CREATOR_ONLY, AS_LEGACY_READER), [200, 200, 403, 403, 403])
+        self.assertEqual(self.answers(self.READS + self.CREATOR_ONLY, AS_LEGACY_READER), [200, 200, 403, 403])
         self.records["abcdef012345"]["status"] = "processing"
-        self.assertEqual(self.answers(self.READS + self.CREATOR_ONLY, AS_LEGACY_READER), [403] * 5)
+        self.assertEqual(self.answers(self.EVERY, AS_LEGACY_READER), [403] * 5)
 
     def test_the_health_check_names_the_running_image(self):
         with patch.dict("os.environ", {"APP_VERSION": "abc123"}):
@@ -562,14 +623,14 @@ class LegacyRouteSecurity(unittest.TestCase):
                         self.records[case["id"]] = {"status": "completed", "owner": OWNER, **case["record"]}
                         for headers in (AUTH, AS_OTHER):
                             self.assertEqual(self.answers(self.READS, headers, case["id"]), [200 if allowed else 404] * 2)
-                        self.assertEqual(self.answers(self.CREATOR_ONLY, AUTH, case["id"]),
+                        self.assertEqual(self.answers(self.CREATOR_ONLY + self.DELETE, AUTH, case["id"]),
                                          [200, 409, 200] if allowed else [404] * 3)
                         self.assertEqual(folder.exists(), not allowed)
                         folder = self.make_task(case["id"])
                         self.records[case["id"]] = {"status": "completed", **case["record"]}
-                        self.assertEqual(self.answers(self.READS + self.CREATOR_ONLY, AS_LEGACY_READER, case["id"]),
-                                         [200, 200, 403, 403, 403] if allowed else [404] * 5)
-                        self.assertTrue(folder.exists())
+                        self.assertEqual(self.answers(self.EVERY, AS_LEGACY_READER, case["id"]),
+                                         [200, 200, 403, 403, 200] if allowed else [404] * 5)
+                        self.assertEqual(folder.exists(), not allowed)
         self.background.assert_not_called()
 
     def test_a_download_reads_only_the_container_of_this_environment(self):
@@ -620,6 +681,14 @@ class LegacyRouteSecurity(unittest.TestCase):
             fetch.assert_not_called()
             self.assertEqual(asgi("GET", "/api/azure/subscriptions", AUTH + [("x-azure-authorization", "Bearer synthetic-arm")])[0], 200)
         fetch.assert_called_once_with("Bearer synthetic-arm")
+
+    # ----- Server -----------------------------------------------------------------------------------------------------
+
+    def test_idle_connections_outlive_azures_proxy(self):
+        """Otherwise a status check now and then meets a connection that is just closing: error 502 for finished work."""
+        dockerfile = Path(__file__).resolve().parent.parent / "python-backend-test" / "Dockerfile"
+        command = json.loads(re.search(r"^CMD (\[.*\])$", dockerfile.read_text(encoding="utf-8"), re.M)[1])
+        self.assertGreater(int(command[command.index("--timeout-keep-alive") + 1]), 230)
 
 
 if __name__ == "__main__":

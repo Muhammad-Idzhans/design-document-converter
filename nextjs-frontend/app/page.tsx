@@ -7,6 +7,8 @@ import { signIn, useSession } from "next-auth/react";
 import { useEffect, useState } from "react";
 
 const isAuthDisabled = process.env.NEXT_PUBLIC_DISABLE_AUTH === "true";
+// Only the Final Configuration needs a sign-in, so that is where it leads.
+const AFTER_SIGN_IN = "/generate/final-config";
 
 export default function LoginPage() {
     const router = useRouter();
@@ -16,7 +18,7 @@ export default function LoginPage() {
     useEffect(() => {
         if (!isAuthDisabled && status === "authenticated") {
             setIsRedirecting(true);
-            router.push("/generate/design-document");
+            router.push(AFTER_SIGN_IN);
         }
     }, [status, router]);
 
@@ -24,7 +26,7 @@ export default function LoginPage() {
         if (isAuthDisabled) {
             router.push("/generate/design-document");
         } else {
-            signIn("azure-ad", { callbackUrl: "/generate/design-document" });
+            signIn("azure-ad", { callbackUrl: AFTER_SIGN_IN });
         }
     };
 
@@ -49,12 +51,12 @@ export default function LoginPage() {
                 </div>
 
                 <h3 className="fw-bold mb-2">
-                    {isAuthDisabled ? "Welcome to Document Generator" : "Welcome Back"}
+                    {isAuthDisabled ? "Welcome to Document Generator" : "Sign in to continue"}
                 </h3>
                 <p className="text-muted mb-4">
                     {isAuthDisabled
                         ? "Design & Configuration Document Converter"
-                        : "Sign in to Enfrasys Document Generator"}
+                        : "Azure and Microsoft 365 Final Configuration documents need your Microsoft account."}
                 </p>
 
                 {isAuthDisabled ? (
@@ -84,6 +86,11 @@ export default function LoginPage() {
                             <path fill="#ffb900" d="M11 11h9v9h-9z" />
                         </svg>
                         Sign in with Microsoft
+                    </Button>
+                )}
+                {!isAuthDisabled && (
+                    <Button type="link" className="mt-3" onClick={() => router.push("/generate/design-document")}>
+                        Continue without signing in
                     </Button>
                 )}
             </div>

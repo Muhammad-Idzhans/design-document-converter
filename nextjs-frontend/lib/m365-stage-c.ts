@@ -59,7 +59,7 @@ export async function fetchM365Task(path: string, init?: RequestInit) {
   if (url.origin !== window.location.origin || !url.pathname.startsWith("/api/m365/entra/")) {
     throw new Error("Unable to verify access.");
   }
-  // Without a connection the hosted site still opens the user's documents from before connections were verified.
+  // Without a connection the hosted site still opens saved documents, and the user's from before connections were verified.
   const reconnect = () => hostedM365() && url.pathname.startsWith("/api/m365/entra/tasks") && !init?.signal?.aborted
     ? fetch(url, { ...init, cache: "no-store", credentials: "same-origin", redirect: "error" })
     : unavailable(401, "Reconnect your Client Tenant Connection.");

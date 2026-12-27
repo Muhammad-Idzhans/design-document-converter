@@ -25,8 +25,10 @@ async function forwardTask(request: NextRequest, { params }: Context) {
   if (!secret || !rendererSecret || rendererSecret.length < 32) {
     return error(503, "The Entra export service is not configured.");
   }
+  // History is shared: everyone may read or delete a saved document. Saving one again needs its signed-in creator.
+  const shared = request.method === "GET" || request.method === "DELETE";
   const session = await getToken({ req: request, secret });
-  if (!session?.sub) return error(401, "Sign in to Document Generator to access this document.");
+  if (!session?.sub && !shared) return error(401, "Sign in to Document Generator to access this document.");
 
   const { taskId } = await params;
   if (!/^entra-[a-f0-9]{32}$/.test(taskId)) return error(404, "This Entra task is unavailable.");
@@ -40,10 +42,11 @@ async function forwardTask(request: NextRequest, { params }: Context) {
 
   try {
     const trusted: Record<string, string> = {
-      Authorization: "Bearer " + rendererSecret, "X-Entra-Owner": encodeURIComponent(session.sub),
+      Authorization: "Bearer " + rendererSecret, "X-Entra-Owner": encodeURIComponent(session?.sub || "visitor"),
+      ...(shared && { "X-Shared-History": "1" }),
     };
     let signal = request.signal;
-    if (stageCRequested()) {
+    if (stageCRequested() && session?.sub) {
       const access = await verifyStageCBinding(request, session);
       if (access.status !== "verified" && m365Runtime() !== "hosted") return access.status === "reconnect"
         ? error(401, "Reconnect your Client Tenant Connection.") : error(403, "Unable to verify access.");

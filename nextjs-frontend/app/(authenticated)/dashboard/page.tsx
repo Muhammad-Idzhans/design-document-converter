@@ -47,6 +47,7 @@ import dayjs from 'dayjs';
 import { costNote, resolveCost } from '@/lib/cost';
 import { fetchM365Task } from '@/lib/m365-stage-c';
 import { parseStoredTimestamp, storedTimestampMs } from '@/lib/timestamps';
+import { mergeHistory } from '@/lib/merge-history';
 
 const { Title, Text } = Typography;
 
@@ -117,12 +118,12 @@ export default function DashboardPage() {
             const m365Tasks = Array.isArray(m365Data?.data) ? m365Data.data : null;
 
             if (historyData.data) {
-                setTasks([...historyData.data, ...(m365Tasks ?? [])]
+                setTasks(mergeHistory(historyData.data, m365Tasks ?? [])
                     .sort((a, b) => storedTimestampMs(b.createdAt) - storedTimestampMs(a.createdAt)));
             }
             else message.error("Failed to load existing document history.");
             setHidden(historyData.hidden || 0);
-            setM365Missing(!m365Tasks);
+            setM365Missing(!m365Tasks && historyData.signedIn !== false);
             setLastUpdated(dayjs().format('h:mm:ss A'));
         } catch (error) {
             console.error("Dashboard fetch error:", error);
@@ -230,8 +231,8 @@ export default function DashboardPage() {
     const costGaps = [
         metrics.withoutCost > 0 && `${plural(metrics.withoutCost)} without a known cost not counted`,
         metrics.incomplete > 0 && `${plural(metrics.incomplete)} with usage that has no confirmed price`,
-        hidden > 0 && `${plural(hidden)} without a recorded creator or environment not counted`,
-        m365Missing && 'Microsoft 365 documents could not be loaded',
+        hidden > 0 && `${plural(hidden)} without a clearly recorded environment not counted`,
+        m365Missing && 'your own Microsoft 365 documents could not be loaded',
     ].filter(Boolean);
 
     // 2. Dynamic Document Type Aggregation (Supports any number of future document types)

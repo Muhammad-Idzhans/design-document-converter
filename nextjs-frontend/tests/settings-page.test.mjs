@@ -32,7 +32,7 @@ function api(documents, documentId) {
     process: { env: { COSMOS_DB_URI: "https://x.invalid", COSMOS_DB_KEY: "k", COSMOS_DB_SETTINGS_DOCUMENT_ID: documentId } },
     require: (name) => ({
       "@azure/cosmos": { CosmosClient: class { database() { return { container: () => container }; } } },
-      "@/lib/api-auth": { sessionRefusal: async () => null, changeRefusal: async () => null },
+      "@/lib/api-auth": { pageRefusal: () => null, signInRefusal: async () => null, requestOwner: async () => ({ owner: "user-a", signedIn: true }) },
       "next/server": { NextResponse: Response },
     })[name],
   });

@@ -12,6 +12,7 @@ Design Document and Final Config Document generators:
 - Heading number stripping for Word multilevel lists
 """
 
+import hashlib
 import json
 import os
 import re
@@ -20,6 +21,7 @@ import signal
 import subprocess
 import sys
 import time
+import zipfile
 from contextlib import contextmanager
 from io import BytesIO
 from pathlib import Path
@@ -110,10 +112,21 @@ def _terminate_process_tree(proc: subprocess.Popen) -> bytes:
         return b""
 
 
+# What Pandoc and LibreOffice need from the environment. The rest, with every key of the application, is not passed on.
+_CHILD_ENVIRONMENT = re.compile(r"PATH|HOME|USER(NAME|PROFILE)?|LANG|LC_\w+|TZ|TMPDIR|TE?MP|DISPLAY|XDG_\w+|FONTCONFIG_\w+|SYSTEM(ROOT|DRIVE)"
+                                r"|WINDIR|COMSPEC|PATHEXT|(LOCAL)?APPDATA|(ALLUSERS|PUBLIC)(PROFILE)?|PROGRAM(FILES|DATA|W6432).*"
+                                r"|COMMONPROGRAM.*|HOME(DRIVE|PATH)|NUMBER_OF_PROCESSORS|PROCESSOR_\w+", re.I)
+
+
+def _child_environment(**extra) -> dict:
+    """The environment for a converter that handles document content."""
+    return {**{name: value for name, value in os.environ.items() if _CHILD_ENVIRONMENT.fullmatch(name)}, **extra}
+
+
 def _run_libreoffice(cmd, timeout: int):
     """Run one LibreOffice command. Returns (exit_code, stderr, timed_out); after a timeout the whole LibreOffice process
     tree has been stopped and exit_code is the kill status."""
-    options = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE}
+    options = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "env": _child_environment()}
     if os.name == "nt":
         options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
     else:
@@ -128,6 +141,16 @@ def _run_libreoffice(cmd, timeout: int):
     except BaseException:
         _terminate_process_tree(proc)
         raise
+
+
+def require_pptx(path: str) -> None:
+    """Refuse an upload that is not a PowerPoint presentation. LibreOffice goes by the content, not by the name, and would
+    open a spreadsheet, database or web page with that ending too. The extraction reads the file in the same way later."""
+    from pptx import Presentation
+    try:
+        Presentation(path)
+    except Exception:
+        raise ValueError("The uploaded file is not a readable PowerPoint presentation (.pptx).") from None
 
 
 def convert_pptx_to_pdf(pptx_path: str, pdf_path: str) -> None:
@@ -150,6 +173,7 @@ def convert_pptx_to_pdf(pptx_path: str, pdf_path: str) -> None:
             [soffice, "--headless", "--nologo", "--nofirststartwizard",
              "--norestore",
              f"-env:UserInstallation=file:///{user_profile.replace(os.sep, '/')}",
+             "--infilter=Impress MS PowerPoint 2007 XML",  # never another format, whatever the content looks like
              "--convert-to", "pdf", "--outdir", out_dir, abs_pptx],
             timeout)
         duration = time.monotonic() - started
@@ -200,7 +224,7 @@ def _update_toc_with_libreoffice(docx_path: str) -> None:
                  "--infilter=Microsoft Word 2007-2019 XML",
                  "--convert-to", "docx:Microsoft Word 2007-2019 XML",
                  "--outdir", out_dir, abs_path],
-                check=True, timeout=120,
+                check=True, timeout=120, env=_child_environment(),
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE
             )
         finally:
@@ -324,12 +348,13 @@ def _toc_layout_session(tools, work: Path, bookmarks):
     office = subprocess.Popen(
         [str(soffice), f"-env:UserInstallation={(work / 'profile').as_uri()}", "--headless", "--invisible", "--nologo",
          "--nodefault", "--norestore", f"--accept=pipe,name={pipe};urp;StarOffice.ServiceManager"],
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **_process_group_options())
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=_child_environment(),
+        **_process_group_options())
 
     def run(url, stop, timeout):
         proc = subprocess.Popen([str(python), "-c", _TOC_LAYOUT_SCRIPT, pipe, url, str(names), stop],
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                **_process_group_options())
+                                env=_child_environment(), **_process_group_options())
         try:
             out, _ = proc.communicate(timeout=timeout)
         except BaseException:
@@ -744,26 +769,67 @@ def normalise_markdown_for_pandoc(markdown: str) -> str:
     return "\n".join(out)
 
 
-def _pandoc_md_to_raw_docx(md_path: str, docx_path: str) -> None:
-    """Phase 1: Use Pandoc to convert Markdown to a raw DOCX with the Enfrasys template."""
+PANDOC_TIMEOUT_SECONDS = 180
+MARKDOWN_FILTER = Path(__file__).resolve().with_name("doc_allow.lua")
+MARKDOWN_FILTER_SHA256 = "cd94e3a61e9f7a8d3eba12b4b5e606ffd402c9866fa2bffd76dd2dc8c8a80657"
+
+
+def trusted_markdown_filter() -> str:
+    """The application's own filter. Pandoc accepts an empty filter and then checks nothing, so the digest also stops a
+    truncated or edited file."""
+    content = MARKDOWN_FILTER.read_bytes().replace(b"\r\n", b"\n")
+    if hashlib.sha256(content).hexdigest() != MARKDOWN_FILTER_SHA256:
+        raise ValueError("The Markdown filter is not the approved one.")
+    return str(MARKDOWN_FILTER)
+
+
+def is_picture(data: bytes) -> bool:
+    """Whether the content starts like a bitmap or Windows metafile. SVG is text that can point to other files: not one."""
+    return (data.startswith((b"\x89PNG\r\n", b"\xff\xd8\xff", b"GIF8", b"BM", b"II*\0", b"MM\0*", b"II\xbc\x01",
+                             b"\xd7\xcd\xc6\x9a", b"\x01\0\x09\0", b"\x02\0\x09\0"))
+            or (data[:4] == b"RIFF" and data[8:12] == b"WEBP") or (data[:4] == b"\x01\0\0\0" and data[40:44] == b" EMF"))
+
+
+def _pandoc_md_to_raw_docx(md_path: str, docx_path: str, images=()) -> None:
+    """Phase 1: Use Pandoc to convert Markdown to a raw DOCX with the Enfrasys template.
+
+    `images` are the names of the pictures in the task's images folder that the Markdown may use. Any other image, also a
+    file of this server or a web address, becomes its caption (doc_allow.lua)."""
     import pypandoc
 
     template_file = str(SCRIPT_DIR / "enfrasys_template.docx")
     if not os.path.exists(template_file):
         raise FileNotFoundError(f"Deployment Error: enfrasys_template.docx is missing at {template_file}")
 
-    task_dir_str = str(Path(md_path).parent.resolve())
-    extra_args = [
-        f"--reference-doc={template_file}",
-        f"--resource-path={task_dir_str}"
-    ]
-
-    pypandoc.convert_file(
-        str(md_path),
-        "docx",
-        outputfile=str(docx_path),
-        extra_args=extra_args
-    )
+    task_dir = Path(md_path).parent.resolve()
+    allowed = []
+    for name in images:
+        file = task_dir / "images" / name
+        if Path(name).name == name and "\n" not in name and file.is_file() and not file.is_symlink():
+            with open(file, "rb") as content:
+                if is_picture(content.read(64)):
+                    allowed.append(f"images/{name}")
+    try:
+        subprocess.run(
+            # A text that starts with --- or % is content, never settings for Pandoc.
+            [pypandoc.get_pandoc_path(), "--from=markdown-yaml_metadata_block-pandoc_title_block", "--to=docx",
+             f"--lua-filter={trusted_markdown_filter()}", f"--reference-doc={template_file}", f"--resource-path={task_dir}",
+             f"--output={docx_path}", str(Path(md_path).resolve())],
+            env=_child_environment(DOC_ALLOWED_IMAGES="\n".join(allowed)), stdin=subprocess.DEVNULL, capture_output=True,
+            check=True, timeout=PANDOC_TIMEOUT_SECONDS)
+        # The second check, independent of the filter: nothing but pictures may be inside.
+        with zipfile.ZipFile(docx_path) as package:
+            for part in package.namelist():
+                if part.startswith("word/media/") and not part.endswith("/"):
+                    with package.open(part) as content:
+                        if not is_picture(content.read(64)):
+                            raise ValueError("The document contains a file that is not a picture.")
+    except Exception as e:
+        Path(docx_path).unlink(missing_ok=True)
+        if isinstance(e, subprocess.CalledProcessError):
+            # Pandoc's own message can contain parts of the document.
+            raise RuntimeError(f"Pandoc exited with code {e.returncode}.") from None
+        raise
 
 
 def _apply_header_footer(doc, document_title, client_logo_path,

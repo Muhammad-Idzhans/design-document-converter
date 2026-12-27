@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import type { NextRequest } from 'next/server';
 import { CosmosClient } from '@azure/cosmos';
-import { changeRefusal, sessionRefusal } from '@/lib/api-auth';
+import { pageRefusal, requestOwner, signInRefusal } from '@/lib/api-auth';
 
 // Initialize Cosmos DB Client
 const endpoint = process.env.COSMOS_DB_URI || "";
@@ -35,7 +35,7 @@ async function readSettings(id: string): Promise<Settings | undefined> {
 }
 
 export async function GET(request: NextRequest) {
-    const refusal = await sessionRefusal(request);
+    const refusal = pageRefusal(request);
     if (refusal) return refusal;
 
     try {
@@ -45,9 +45,9 @@ export async function GET(request: NextRequest) {
 
         const own = await readSettings(documentId);
         const settings = own ?? (documentId === SHARED_ID ? undefined : await readSettings(SHARED_ID));
-        // "source" and "canSave" tell the page which values these are and whether they can be changed; neither is stored.
+        // "source", "canSave" and "signedIn" tell the page which values these are and who can change them; none is stored.
         return NextResponse.json({ ...DEFAULTS, ...settings, source: own ? "saved" : settings ? "shared" : "defaults",
-            canSave });
+            canSave, signedIn: (await requestOwner(request)).signedIn });
     } catch (error) {
         console.error("Failed to read settings from Cosmos DB:", (error as { code?: number }).code ?? "unknown error");
         return NextResponse.json({ error: "Failed to read settings" }, { status: 500 });
@@ -66,7 +66,7 @@ function comparableRate(value: unknown) {
 
 export async function POST(request: NextRequest) {
     // Any signed-in user may save, as before: the application has no administrator role.
-    const refusal = await changeRefusal(request);
+    const refusal = await signInRefusal(request);
     if (refusal) return refusal;
     if (!canSave) {
         return NextResponse.json({ error: "Settings are read-only here, because they are shared with Production." }, { status: 403 });
