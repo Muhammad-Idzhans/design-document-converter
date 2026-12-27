@@ -164,7 +164,7 @@ jobs:
           BACKEND_VERSION: ${{ steps.validated.outputs.version }}
           # Backend versions released for Production, separated by spaces. Add one only in a reviewed pull request, after
           # the written release approval of the Production owner.
-          APPROVED_VERSIONS: "ef25e047232f"
+          APPROVED_VERSIONS: "1ee7157686e6"
           # Never released, whatever the list above says. The reasons are in the private release notes.
           REFUSED_VERSIONS: "285d57d1031d"
         run: |
